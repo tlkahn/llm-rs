@@ -109,12 +109,13 @@ fn close_node(node: &mut serde_json::Value, path: &str) -> Result<(), LlmError> 
         Some(t) => t == "object",
         None => false,
     };
+    // The keyword constrains objects even where `type` is omitted.
+    if node.get("additionalProperties").is_some_and(|v| v != false) {
+        return Err(LlmError::Config(format!(
+            "schema at {path}: additionalProperties must be false or omitted"
+        )));
+    }
     if is_object {
-        if node.get("additionalProperties").is_some_and(|v| v != false) {
-            return Err(LlmError::Config(format!(
-                "schema at {path}: additionalProperties must be false or omitted"
-            )));
-        }
         node.insert("additionalProperties".into(), false.into());
     }
     for key in ["properties", "$defs", "definitions"] {
@@ -339,6 +340,35 @@ mod tests {
             ),
             "{err}"
         );
+    }
+
+    #[test]
+    fn close_schema_rejects_explicit_true_without_type() {
+        let err = close_schema(&serde_json::json!({
+            "type": "object",
+            "properties": {
+                "address": {
+                    "properties": {"city": {"type": "string"}},
+                    "additionalProperties": true
+                }
+            }
+        }))
+        .unwrap_err();
+        assert!(
+            err.to_string().contains(
+                "schema at $.properties.address: additionalProperties must be false or omitted"
+            ),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn close_schema_keeps_explicit_false_without_type() {
+        let schema = serde_json::json!({
+            "properties": {"city": {"type": "string"}},
+            "additionalProperties": false
+        });
+        assert_eq!(close_schema(&schema).unwrap(), schema);
     }
 
     #[test]
