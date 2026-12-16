@@ -8,12 +8,11 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use async_trait::async_trait;
 use futures::StreamExt;
 use llm_anthropic::provider::AnthropicProvider;
 use llm_core::retry::RetryConfig;
 use llm_core::stream::Chunk;
-use llm_core::types::{Message, ModelInfo, Options, Prompt, Response, ToolCall, ToolResult, Usage};
+use llm_core::types::{Message, Options, Prompt, Response, ToolCall, ToolResult, Usage};
 use llm_core::{
     chain, multi_schema, parse_schema_dsl as core_parse_schema_dsl, ChainEvent, ChainResult,
     ParallelConfig, Provider,
@@ -32,43 +31,8 @@ use crate::tools::WasmToolRegistry;
 const WASM_PKG_VERSION: &str = env!("CARGO_PKG_VERSION");
 const DEFAULT_CHAIN_LIMIT: usize = 5;
 
-enum ProviderImpl {
-    OpenAi(OpenAiProvider),
-    Anthropic(AnthropicProvider),
-}
-
-#[async_trait(?Send)]
-impl Provider for ProviderImpl {
-    fn id(&self) -> &str {
-        match self {
-            ProviderImpl::OpenAi(p) => p.id(),
-            ProviderImpl::Anthropic(p) => p.id(),
-        }
-    }
-
-    fn models(&self) -> Vec<ModelInfo> {
-        match self {
-            ProviderImpl::OpenAi(p) => p.models(),
-            ProviderImpl::Anthropic(p) => p.models(),
-        }
-    }
-
-    async fn execute(
-        &self,
-        model: &str,
-        prompt: &Prompt,
-        key: Option<&str>,
-        stream: bool,
-    ) -> llm_core::Result<llm_core::stream::ResponseStream> {
-        match self {
-            ProviderImpl::OpenAi(p) => p.execute(model, prompt, key, stream).await,
-            ProviderImpl::Anthropic(p) => p.execute(model, prompt, key, stream).await,
-        }
-    }
-}
-
 pub(crate) struct LlmClientInner {
-    pub provider: ProviderImpl,
+    pub provider: Box<dyn Provider>,
     pub model: String,
     pub api_key: String,
     pub registry: WasmToolRegistry,
@@ -99,7 +63,7 @@ impl LlmClient {
     pub fn new_with_base_url(api_key: &str, model: &str, base_url: &str) -> Self {
         Self {
             inner: Rc::new(LlmClientInner {
-                provider: ProviderImpl::OpenAi(OpenAiProvider::new(base_url)),
+                provider: Box::new(OpenAiProvider::new(base_url)),
                 model: model.to_string(),
                 api_key: api_key.to_string(),
                 registry: WasmToolRegistry::new(),
@@ -125,7 +89,7 @@ impl LlmClient {
     pub fn new_anthropic_with_base_url(api_key: &str, model: &str, base_url: &str) -> Self {
         Self {
             inner: Rc::new(LlmClientInner {
-                provider: ProviderImpl::Anthropic(AnthropicProvider::new(base_url)),
+                provider: Box::new(AnthropicProvider::new(base_url)),
                 model: model.to_string(),
                 api_key: api_key.to_string(),
                 registry: WasmToolRegistry::new(),
@@ -315,7 +279,7 @@ impl LlmClient {
 
         let start = js_sys::Date::now();
         let retry_cfg = self.inner.retry_config.borrow().clone();
-        let retry = RetryProvider::new(&self.inner.provider, retry_cfg);
+        let retry = RetryProvider::new(self.inner.provider.as_ref(), retry_cfg);
         let result = chain(
             &retry,
             &self.inner.model,
@@ -390,7 +354,7 @@ impl LlmClient {
 
         let start = js_sys::Date::now();
         let retry_cfg = self.inner.retry_config.borrow().clone();
-        let retry = RetryProvider::new(&self.inner.provider, retry_cfg);
+        let retry = RetryProvider::new(self.inner.provider.as_ref(), retry_cfg);
         let result = chain(
             &retry,
             &self.inner.model,
@@ -471,7 +435,7 @@ impl LlmClient {
 
         let mut on_chunk = |_: &Chunk| {};
         let start = js_sys::Date::now();
-        let retry = RetryProvider::new(&self.inner.provider, effective_retry);
+        let retry = RetryProvider::new(self.inner.provider.as_ref(), effective_retry);
         let result = chain(
             &retry,
             &model,
@@ -591,7 +555,7 @@ impl LlmClient {
     ) -> Result<String, JsError> {
         let start = js_sys::Date::now();
         let retry_cfg = self.inner.retry_config.borrow().clone();
-        let retry = RetryProvider::new(&self.inner.provider, retry_cfg);
+        let retry = RetryProvider::new(self.inner.provider.as_ref(), retry_cfg);
         let response = retry
             .execute(&self.inner.model, &prompt, Some(&self.inner.api_key), stream)
             .await
@@ -651,7 +615,7 @@ impl LlmClient {
         };
         let start = js_sys::Date::now();
         let retry_cfg = self.inner.retry_config.borrow().clone();
-        let retry = RetryProvider::new(&self.inner.provider, retry_cfg);
+        let retry = RetryProvider::new(self.inner.provider.as_ref(), retry_cfg);
         let result = chain(
             &retry,
             &self.inner.model,
@@ -710,7 +674,7 @@ impl LlmClient {
 
         let start = js_sys::Date::now();
         let retry_cfg = self.inner.retry_config.borrow().clone();
-        let retry = RetryProvider::new(&self.inner.provider, retry_cfg);
+        let retry = RetryProvider::new(self.inner.provider.as_ref(), retry_cfg);
         let result: ChainResult = chain(
             &retry,
             &self.inner.model,
@@ -929,4 +893,56 @@ fn build_schema(js_value: JsValue, multi: bool) -> Result<Value, JsError> {
 pub fn parse_schema_dsl(dsl: &str) -> Result<JsValue, JsError> {
     let value = core_parse_schema_dsl(dsl).map_err(|e| JsError::new(&e.to_string()))?;
     serde_wasm_bindgen::to_value(&value).map_err(|e| JsError::new(&e.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wasm_bindgen_test::wasm_bindgen_test;
+
+    /// A provider whose `validate` rejects every prompt.
+    struct RejectAll;
+
+    #[async_trait::async_trait(?Send)]
+    impl Provider for RejectAll {
+        fn id(&self) -> &str {
+            "mock"
+        }
+        fn models(&self) -> Vec<llm_core::types::ModelInfo> {
+            vec![]
+        }
+        fn validate(&self, model: &str, _prompt: &Prompt) -> llm_core::Result<()> {
+            Err(llm_core::LlmError::Config(format!("{model} rejected")))
+        }
+        async fn execute(
+            &self,
+            _model: &str,
+            _prompt: &Prompt,
+            _key: Option<&str>,
+            _stream: bool,
+        ) -> llm_core::Result<llm_core::stream::ResponseStream> {
+            unreachable!("validate only")
+        }
+    }
+
+    #[wasm_bindgen_test]
+    fn client_provider_reports_its_key() {
+        for (model, key) in [("gpt-4o-mini", "openai"), ("claude-haiku-4-5", "anthropic")] {
+            let client = LlmClient::new("key", model);
+            let retry = RetryProvider::new(client.inner.provider.as_ref(), RetryConfig::default());
+            assert_eq!(retry.needs_key(), Some(key));
+        }
+    }
+
+    #[wasm_bindgen_test]
+    fn client_retry_forwards_validate() {
+        let mut client = LlmClient::new("key", "gpt-4o-mini");
+        Rc::get_mut(&mut client.inner).unwrap().provider = Box::new(RejectAll);
+        let retry = RetryProvider::new(client.inner.provider.as_ref(), RetryConfig::default());
+        let result = retry.validate("some-model", &Prompt::new("test"));
+        assert_eq!(
+            result.err().map(|e| e.to_string()).as_deref(),
+            Some("config error: some-model rejected")
+        );
+    }
 }

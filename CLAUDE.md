@@ -130,7 +130,7 @@ Binary name: `llm`. Built with `clap` derive macros.
 
 ### WASM + Python multi-provider
 
-Both `llm-wasm` and `llm-python` use an internal `ProviderImpl` enum dispatching to either `OpenAiProvider` or `AnthropicProvider`. Auto-detection from model name: `"claude*"` -> Anthropic, otherwise OpenAI. Explicit constructors available for full control.
+Both `llm-wasm` and `llm-python` hold a `Box<dyn Provider>` containing either `OpenAiProvider` or `AnthropicProvider`. Auto-detection from model name: `"claude*"` -> Anthropic, otherwise OpenAI. Explicit constructors available for full control.
 
 ### Persistent logs and programmatic agents (bindings)
 
