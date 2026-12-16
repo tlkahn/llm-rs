@@ -3,7 +3,9 @@ use futures::StreamExt;
 use serde::{Deserialize, Serialize};
 
 use crate::provider::Provider;
-use crate::stream::{Chunk, collect_text, collect_tool_calls, collect_usage};
+use crate::stream::{
+    Chunk, StopReason, collect_stop_reason, collect_text, collect_tool_calls, collect_usage,
+};
 use crate::types::{Message, Prompt, ToolCall, ToolResult, Usage};
 
 /// Trait for executing tool calls. Implement this to provide tool execution logic.
@@ -123,12 +125,15 @@ pub struct ChainResult {
     /// Final message history after the chain loop completes — includes the
     /// seed messages, every assistant turn, and any tool-result messages.
     pub messages: Vec<Message>,
+    /// Why the final iteration stopped, if the provider reported it.
+    pub stop_reason: Option<StopReason>,
 }
 
 /// Run a chain loop: execute -> collect tool calls -> execute tools -> repeat.
 ///
 /// Stops when:
 /// - No tool calls are returned (normal completion)
+/// - the reply was cut off or refused (its tool calls are dropped, not run)
 /// - `chain_limit` iterations are reached
 /// - `budget` is exceeded (graceful stop after completing current iteration)
 ///
@@ -156,6 +161,7 @@ pub async fn chain(
     let mut on_event = on_event;
     let mut cumulative_usage: Option<Usage> = None;
     let mut budget_exhausted = false;
+    let mut stop_reason = None;
 
     // Seed messages from initial prompt
     let mut messages: Vec<Message> = if initial_prompt.messages.is_empty() {
@@ -176,7 +182,9 @@ pub async fn chain(
         // Build prompt with accumulated messages + preserved metadata
         let mut prompt = Prompt::new(&initial_prompt.text)
             .with_tools(initial_prompt.tools.clone())
-            .with_messages(messages.clone());
+            .with_messages(messages.clone())
+            .with_attachments(initial_prompt.attachments.clone());
+        prompt.options = initial_prompt.options.clone();
         if let Some(system) = &initial_prompt.system {
             prompt = prompt.with_system(system);
         }
@@ -193,6 +201,19 @@ pub async fn chain(
             let chunk = result?;
             on_chunk(&chunk);
             iteration_chunks.push(chunk);
+        }
+
+        // A reply that was cut off or refused may hold partial tool calls. They
+        // must not run, and keeping them without results would make the history
+        // invalid for the next request.
+        stop_reason = collect_stop_reason(&iteration_chunks);
+        if matches!(
+            stop_reason,
+            Some(StopReason::MaxTokens | StopReason::Refusal)
+        ) {
+            iteration_chunks.retain(|c| {
+                !matches!(c, Chunk::ToolCallStart { .. } | Chunk::ToolCallDelta { .. })
+            });
         }
 
         let tool_calls = collect_tool_calls(&iteration_chunks);
@@ -253,6 +274,7 @@ pub async fn chain(
         total_usage: cumulative_usage,
         budget_exhausted,
         messages,
+        stop_reason,
     })
 }
 
@@ -1302,6 +1324,150 @@ mod tests {
             peak.load(Ordering::SeqCst),
             1,
             "expected peak == 1 on single-call fast path"
+        );
+    }
+
+    #[tokio::test]
+    async fn chain_passes_options_to_every_iteration() {
+        let provider = MockProvider::new(vec![
+            tool_call_response("test_tool", "tc_1", "{}"),
+            text_response("Done!"),
+        ]);
+        let prompt = Prompt::new("Go")
+            .with_tools(vec![make_tool()])
+            .with_option("max_tokens", serde_json::json!(50));
+
+        let _ = chain(
+            &provider, "mock-model", prompt, None, false,
+            &MockExecutor, 5, &mut |_| {}, None, None,
+            ParallelConfig::default(),
+        ).await.unwrap();
+
+        let prompts = provider.captured_prompts.lock().unwrap();
+        assert_eq!(prompts.len(), 2);
+        for prompt in prompts.iter() {
+            assert_eq!(prompt.options.get("max_tokens"), Some(&serde_json::json!(50)));
+        }
+    }
+
+    #[tokio::test]
+    async fn chain_passes_attachments_to_every_iteration() {
+        let provider = MockProvider::new(vec![
+            tool_call_response("test_tool", "tc_1", "{}"),
+            text_response("Done!"),
+        ]);
+        let image = crate::Attachment {
+            mime_type: Some("image/png".into()),
+            source: crate::AttachmentSource::Url("https://example.com/a.png".into()),
+        };
+        let prompt = Prompt::new("Describe")
+            .with_tools(vec![make_tool()])
+            .with_attachments(vec![image.clone()]);
+
+        let _ = chain(
+            &provider, "mock-model", prompt, None, false,
+            &MockExecutor, 5, &mut |_| {}, None, None,
+            ParallelConfig::default(),
+        ).await.unwrap();
+
+        let prompts = provider.captured_prompts.lock().unwrap();
+        assert_eq!(prompts.len(), 2);
+        for prompt in prompts.iter() {
+            assert_eq!(prompt.attachments, vec![image.clone()]);
+        }
+    }
+
+    /// Insert a stop reason before the trailing `Done`.
+    fn with_stop(mut chunks: Vec<Chunk>, reason: StopReason) -> Vec<Chunk> {
+        chunks.insert(chunks.len() - 1, Chunk::Stop(reason));
+        chunks
+    }
+
+    #[tokio::test]
+    async fn chain_result_reports_stop_reason() {
+        let provider = MockProvider::new(vec![
+            with_stop(tool_call_response("test_tool", "tc_1", "{}"), StopReason::ToolUse),
+            with_stop(text_response("Done!"), StopReason::EndTurn),
+        ]);
+        let prompt = Prompt::new("Go").with_tools(vec![make_tool()]);
+
+        let result = chain(
+            &provider, "mock-model", prompt, None, false,
+            &MockExecutor, 5, &mut |_| {}, None, None,
+            ParallelConfig::default(),
+        ).await.unwrap();
+
+        assert_eq!(result.stop_reason, Some(StopReason::EndTurn));
+    }
+
+    #[tokio::test]
+    async fn chain_does_not_run_tools_after_max_tokens() {
+        // The arguments were cut off mid-JSON, so the call must not run.
+        let provider = MockProvider::new(vec![with_stop(
+            tool_call_response("test_tool", "tc_1", "{\"path\": \"/tm"),
+            StopReason::MaxTokens,
+        )]);
+        let prompt = Prompt::new("Go").with_tools(vec![make_tool()]);
+
+        let result = chain(
+            &provider, "mock-model", prompt, None, false,
+            &MockExecutor, 5, &mut |_| {}, None, None,
+            ParallelConfig::default(),
+        ).await.unwrap();
+
+        assert!(result.tool_results.is_empty());
+        assert_eq!(provider.call_count.load(Ordering::SeqCst), 1);
+        assert_eq!(result.stop_reason, Some(StopReason::MaxTokens));
+    }
+
+    #[tokio::test]
+    async fn chain_does_not_run_tools_after_refusal() {
+        let provider = MockProvider::new(vec![with_stop(
+            tool_call_response("test_tool", "tc_1", "{}"),
+            StopReason::Refusal,
+        )]);
+        let prompt = Prompt::new("Go").with_tools(vec![make_tool()]);
+
+        let result = chain(
+            &provider, "mock-model", prompt, None, false,
+            &MockExecutor, 5, &mut |_| {}, None, None,
+            ParallelConfig::default(),
+        ).await.unwrap();
+
+        assert!(result.tool_results.is_empty());
+        assert_eq!(provider.call_count.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn chain_drops_cut_off_tool_calls_from_history_and_chunks() {
+        let response = vec![
+            Chunk::Text("Let me check. ".into()),
+            Chunk::ToolCallStart { name: "test_tool".into(), id: Some("tc_1".into()) },
+            Chunk::ToolCallDelta { content: "{\"path\": \"/tm".into() },
+            Chunk::Stop(StopReason::MaxTokens),
+            Chunk::Done,
+        ];
+        let provider = MockProvider::new(vec![response]);
+        let prompt = Prompt::new("Go").with_tools(vec![make_tool()]);
+
+        let result = chain(
+            &provider, "mock-model", prompt, None, false,
+            &MockExecutor, 5, &mut |_| {}, None, None,
+            ParallelConfig::default(),
+        ).await.unwrap();
+
+        // A call without a matching result would make the next request invalid.
+        let last = result.messages.last().unwrap();
+        assert_eq!(last.role, crate::Role::Assistant);
+        assert_eq!(last.content, "Let me check. ");
+        assert!(last.tool_calls.is_empty());
+        assert_eq!(
+            result.chunks,
+            vec![
+                Chunk::Text("Let me check. ".into()),
+                Chunk::Stop(StopReason::MaxTokens),
+                Chunk::Done,
+            ]
         );
     }
 }
