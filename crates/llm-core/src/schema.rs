@@ -125,6 +125,10 @@ fn close_node(node: &mut serde_json::Value, path: &str) -> Result<(), LlmError> 
             }
         }
     }
+    // By the JSON Schema standard, closed `allOf` branches with different
+    // properties forbid each other's keys. Claude's API merges them instead
+    // (checked live on claude-haiku-5-5, 2026-12-16), and OpenAI rejects any
+    // `allOf`, so closing each branch is right for both.
     for key in ["anyOf", "allOf"] {
         if let Some(branches) = node.get_mut(key).and_then(|v| v.as_array_mut()) {
             for (i, branch) in branches.iter_mut().enumerate() {
@@ -312,6 +316,36 @@ mod tests {
         assert_eq!(closed["anyOf"][0], serde_json::json!({"type": "null"}));
         assert_eq!(closed["anyOf"][1]["additionalProperties"], false);
         assert_eq!(closed["allOf"][0]["additionalProperties"], false);
+    }
+
+    #[test]
+    fn close_schema_closes_all_of_branches_with_different_properties() {
+        let closed = close_schema(&serde_json::json!({
+            "allOf": [
+                {"type": "object", "properties": {"name": {"type": "string"}}, "required": ["name"]},
+                {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]}
+            ]
+        }))
+        .unwrap();
+        assert_eq!(
+            closed,
+            serde_json::json!({
+                "allOf": [
+                    {
+                        "type": "object",
+                        "properties": {"name": {"type": "string"}},
+                        "required": ["name"],
+                        "additionalProperties": false
+                    },
+                    {
+                        "type": "object",
+                        "properties": {"city": {"type": "string"}},
+                        "required": ["city"],
+                        "additionalProperties": false
+                    }
+                ]
+            })
+        );
     }
 
     #[test]
