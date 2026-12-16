@@ -450,6 +450,47 @@ echo '{"text":"Let me search","tool_calls":[{"name":"search","arguments":{"query
     }
 
     #[tokio::test]
+    async fn streamed_stop_line_becomes_chunk() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let script = make_provider_script(
+            dir.path(),
+            "llm-provider-stream-stop",
+            r#"#!/bin/sh
+read _
+echo '{"type":"text","content":"cut"}'
+echo '{"type":"stop","reason":"max_tokens"}'
+echo '{"type":"done"}'
+"#,
+        );
+        let provider = SubprocessProvider::new(
+            script,
+            "stream-stop".into(),
+            vec![ModelInfo::new("stop-model")],
+            KeyRequirement {
+                needed: false,
+                env_var: None,
+            },
+        );
+
+        let chunks: Vec<Chunk> = provider
+            .execute("stop-model", &Prompt::new("test"), None, true)
+            .await
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect()
+            .await;
+
+        assert_eq!(
+            chunks,
+            vec![
+                Chunk::Text("cut".into()),
+                Chunk::Stop(llm_core::StopReason::MaxTokens),
+                Chunk::Done,
+            ]
+        );
+    }
+
+    #[tokio::test]
     async fn provider_response_stop_reason_becomes_chunk() {
         let dir = tempfile::TempDir::new().unwrap();
         let script = make_provider_script(
