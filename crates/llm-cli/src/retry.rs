@@ -34,6 +34,10 @@ impl Provider for RetryProvider<'_> {
         self.inner.key_env_var()
     }
 
+    fn validate(&self, model: &str, prompt: &Prompt) -> Result<()> {
+        self.inner.validate(model, prompt)
+    }
+
     async fn execute(
         &self,
         model: &str,
@@ -329,5 +333,40 @@ mod tests {
         assert_eq!(retry.models().len(), 1);
         assert_eq!(retry.needs_key(), None);
         assert_eq!(retry.key_env_var(), None);
+    }
+
+    /// A provider whose `validate` rejects every prompt.
+    struct RejectAll;
+
+    #[async_trait]
+    impl Provider for RejectAll {
+        fn id(&self) -> &str {
+            "mock"
+        }
+        fn models(&self) -> Vec<ModelInfo> {
+            vec![]
+        }
+        fn validate(&self, model: &str, _prompt: &Prompt) -> Result<()> {
+            Err(LlmError::Config(format!("{model} rejected")))
+        }
+        async fn execute(
+            &self,
+            _model: &str,
+            _prompt: &Prompt,
+            _key: Option<&str>,
+            _stream: bool,
+        ) -> Result<ResponseStream> {
+            unreachable!("validate only")
+        }
+    }
+
+    #[test]
+    fn retry_provider_forwards_validate() {
+        let retry = RetryProvider::new(&RejectAll, no_jitter_config(3));
+        let result = retry.validate("some-model", &Prompt::new("test"));
+        assert_eq!(
+            result.err().map(|e| e.to_string()).as_deref(),
+            Some("config error: some-model rejected")
+        );
     }
 }

@@ -199,6 +199,9 @@ impl Provider for SubprocessProvider {
                     details: None,
                 })));
             }
+            if let Some(reason) = &resp.stop_reason {
+                chunks.push(Ok(Chunk::Stop(reason.as_str().into())));
+            }
             chunks.push(Ok(Chunk::Done));
 
             Ok(Box::pin(futures::stream::iter(chunks)))
@@ -444,5 +447,37 @@ echo '{"text":"Let me search","tool_calls":[{"name":"search","arguments":{"query
         assert_eq!(tool_calls.len(), 1);
         assert_eq!(tool_calls[0].name, "search");
         assert_eq!(tool_calls[0].tool_call_id.as_deref(), Some("tc_1"));
+    }
+
+    #[tokio::test]
+    async fn provider_response_stop_reason_becomes_chunk() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let script = make_provider_script(
+            dir.path(),
+            "llm-provider-stop",
+            "#!/bin/sh\nread _\necho '{\"text\":\"cut\",\"usage\":null,\"stop_reason\":\"max_tokens\"}'",
+        );
+        let provider = SubprocessProvider::new(
+            script,
+            "stop".into(),
+            vec![ModelInfo::new("stop-model")],
+            KeyRequirement {
+                needed: false,
+                env_var: None,
+            },
+        );
+
+        let chunks: Vec<Chunk> = provider
+            .execute("stop-model", &Prompt::new("test"), None, false)
+            .await
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect()
+            .await;
+
+        assert_eq!(
+            llm_core::collect_stop_reason(&chunks),
+            Some(llm_core::StopReason::MaxTokens)
+        );
     }
 }

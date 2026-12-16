@@ -43,6 +43,19 @@ impl StopReason {
     }
 }
 
+/// Inverse of [`StopReason::as_str`]; unknown names become `Other`.
+impl From<&str> for StopReason {
+    fn from(name: &str) -> Self {
+        match name {
+            "end_turn" => StopReason::EndTurn,
+            "tool_use" => StopReason::ToolUse,
+            "max_tokens" => StopReason::MaxTokens,
+            "refusal" => StopReason::Refusal,
+            other => StopReason::Other(other.to_string()),
+        }
+    }
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 pub type ResponseStream = Pin<Box<dyn Stream<Item = Result<Chunk, LlmError>> + Send>>;
 

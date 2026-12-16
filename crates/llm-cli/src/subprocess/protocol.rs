@@ -10,6 +10,7 @@ pub enum ProtocolChunk {
     ToolCallStart { name: String, id: Option<String> },
     ToolCallDelta { content: String },
     Usage { input: Option<u64>, output: Option<u64> },
+    Stop { reason: String },
     Done {},
 }
 
@@ -29,6 +30,9 @@ pub struct ProviderResponse {
     #[serde(default)]
     pub tool_calls: Vec<ToolCall>,
     pub usage: Option<ResponseUsage>,
+    /// Same names as the streaming `stop` chunk.
+    #[serde(default)]
+    pub stop_reason: Option<String>,
 }
 
 /// Usage in a provider response (always concrete, not Option fields).
@@ -49,6 +53,7 @@ impl From<ProtocolChunk> for Chunk {
                 output,
                 details: None,
             }),
+            ProtocolChunk::Stop { reason } => Chunk::Stop(reason.as_str().into()),
             ProtocolChunk::Done {} => Chunk::Done,
         }
     }
@@ -71,8 +76,10 @@ impl From<&Chunk> for ProtocolChunk {
                 input: usage.input,
                 output: usage.output,
             },
-            // Placeholder until the wire protocol gains a stop chunk.
-            Chunk::Stop(_) | Chunk::Done => ProtocolChunk::Done {},
+            Chunk::Stop(reason) => ProtocolChunk::Stop {
+                reason: reason.as_str().to_string(),
+            },
+            Chunk::Done => ProtocolChunk::Done {},
         }
     }
 }
@@ -80,6 +87,7 @@ impl From<&Chunk> for ProtocolChunk {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use llm_core::StopReason;
 
     #[test]
     fn text_serializes_correctly() {
@@ -225,5 +233,30 @@ mod tests {
         assert!(resp.tool_calls.is_empty());
         assert_eq!(resp.usage.as_ref().unwrap().input, 10);
         assert_eq!(resp.usage.as_ref().unwrap().output, 20);
+    }
+
+    #[test]
+    fn stop_chunk_roundtrips() {
+        for (reason, wire) in [
+            (StopReason::EndTurn, "end_turn"),
+            (StopReason::ToolUse, "tool_use"),
+            (StopReason::MaxTokens, "max_tokens"),
+            (StopReason::Refusal, "refusal"),
+            (StopReason::Other("pause_turn".into()), "pause_turn"),
+        ] {
+            let chunk = Chunk::Stop(reason);
+            let json = serde_json::to_string(&ProtocolChunk::from(&chunk)).unwrap();
+            assert_eq!(json, format!(r#"{{"type":"stop","reason":"{wire}"}}"#));
+            let restored: ProtocolChunk = serde_json::from_str(&json).unwrap();
+            assert_eq!(Chunk::from(restored), chunk);
+        }
+    }
+
+    #[test]
+    fn provider_response_without_stop_reason_still_parses() {
+        let json = r#"{"text":"Hello","usage":null}"#;
+        let resp: ProviderResponse = serde_json::from_str(json).unwrap();
+        assert_eq!(resp.text, "Hello");
+        assert!(resp.stop_reason.is_none());
     }
 }
