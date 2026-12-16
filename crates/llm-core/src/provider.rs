@@ -1,6 +1,6 @@
 use async_trait::async_trait;
 
-use crate::error::Result;
+use crate::error::{LlmError, Result};
 use crate::stream::ResponseStream;
 use crate::types::{ModelInfo, Prompt};
 
@@ -76,10 +76,20 @@ pub trait Provider {
     ) -> Result<ResponseStream>;
 }
 
+/// The error to show for a model that was supported once but has been shut
+/// down, or `None` if `model` is not one of those.
+pub fn removed_model_error(model: &str) -> Option<LlmError> {
+    matches!(model, "gpt-4o" | "gpt-4o-mini").then(|| {
+        LlmError::Model(format!(
+            "{model} is no longer supported: OpenAI shuts it down on January 14, 2027. \
+             Use gpt-6-luna instead."
+        ))
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::error::LlmError;
     use crate::stream::Chunk;
     use futures::StreamExt;
 
@@ -238,5 +248,20 @@ mod tests {
     #[test]
     fn provider_validate_defaults_to_ok() {
         assert!(MockProvider.validate("mock-fast", &Prompt::new("Hi")).is_ok());
+    }
+
+    #[test]
+    fn removed_model_error_names_replacement() {
+        for model in ["gpt-4o", "gpt-4o-mini"] {
+            assert_eq!(
+                removed_model_error(model).map(|e| e.to_string()),
+                Some(format!(
+                    "model error: {model} is no longer supported: OpenAI shuts it down on \
+                     January 14, 2027. Use gpt-6-luna instead."
+                ))
+            );
+        }
+        assert!(removed_model_error("gpt-6-luna").is_none());
+        assert!(removed_model_error("gpt-4o-custom").is_none());
     }
 }
