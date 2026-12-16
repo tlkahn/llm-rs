@@ -71,6 +71,7 @@ pub fn parse_schema_dsl(input: &str) -> Result<serde_json::Value, LlmError> {
         "type": "object",
         "properties": properties,
         "required": required,
+        "additionalProperties": false,
     }))
 }
 
@@ -85,7 +86,55 @@ pub fn multi_schema(schema: serde_json::Value) -> serde_json::Value {
             }
         },
         "required": ["items"],
+        "additionalProperties": false,
     })
+}
+
+/// Return a copy of `schema` in which every object sets
+/// `additionalProperties: false`, as both providers' structured output modes
+/// require. An object that explicitly allows extra properties is an error.
+pub fn close_schema(schema: &serde_json::Value) -> Result<serde_json::Value, LlmError> {
+    let mut closed = schema.clone();
+    close_node(&mut closed, "$")?;
+    Ok(closed)
+}
+
+/// `path` locates `node` in the user's schema, for error messages.
+fn close_node(node: &mut serde_json::Value, path: &str) -> Result<(), LlmError> {
+    let Some(node) = node.as_object_mut() else {
+        return Ok(());
+    };
+    let is_object = match node.get("type") {
+        Some(serde_json::Value::Array(types)) => types.iter().any(|t| t == "object"),
+        Some(t) => t == "object",
+        None => false,
+    };
+    if is_object {
+        if node.get("additionalProperties").is_some_and(|v| v != false) {
+            return Err(LlmError::Config(format!(
+                "schema at {path}: additionalProperties must be false or omitted"
+            )));
+        }
+        node.insert("additionalProperties".into(), false.into());
+    }
+    for key in ["properties", "$defs", "definitions"] {
+        if let Some(children) = node.get_mut(key).and_then(|v| v.as_object_mut()) {
+            for (name, child) in children {
+                close_node(child, &format!("{path}.{key}.{name}"))?;
+            }
+        }
+    }
+    for key in ["anyOf", "allOf"] {
+        if let Some(branches) = node.get_mut(key).and_then(|v| v.as_array_mut()) {
+            for (i, branch) in branches.iter_mut().enumerate() {
+                close_node(branch, &format!("{path}.{key}[{i}]"))?;
+            }
+        }
+    }
+    if let Some(items) = node.get_mut("items") {
+        close_node(items, &format!("{path}.items"))?;
+    }
+    Ok(())
 }
 
 fn map_type(t: &str) -> Result<String, LlmError> {
@@ -188,5 +237,131 @@ mod tests {
         assert_eq!(multi["properties"]["items"]["type"], "array");
         assert_eq!(multi["properties"]["items"]["items"], schema);
         assert_eq!(multi["required"][0], "items");
+    }
+
+    #[test]
+    fn parse_dsl_sets_additional_properties_false() {
+        let result = parse_schema_dsl("name str").unwrap();
+        assert_eq!(result["additionalProperties"], false);
+    }
+
+    #[test]
+    fn multi_schema_closes_wrapper_object() {
+        let multi = multi_schema(parse_schema_dsl("name str").unwrap());
+        assert_eq!(multi["additionalProperties"], false);
+    }
+
+    #[test]
+    fn close_schema_adds_key_to_root() {
+        let schema = serde_json::json!({"type": "object", "properties": {"a": {"type": "string"}}});
+        let closed = close_schema(&schema).unwrap();
+        assert_eq!(closed["additionalProperties"], false);
+        assert_eq!(closed["properties"], schema["properties"]);
+    }
+
+    #[test]
+    fn close_schema_recurses_into_properties() {
+        let closed = close_schema(&serde_json::json!({
+            "type": "object",
+            "properties": {
+                "address": {
+                    "type": "object",
+                    "properties": {"geo": {"type": "object", "properties": {}}}
+                },
+                "name": {"type": "string"}
+            }
+        }))
+        .unwrap();
+        let address = &closed["properties"]["address"];
+        assert_eq!(address["additionalProperties"], false);
+        assert_eq!(address["properties"]["geo"]["additionalProperties"], false);
+        assert_eq!(closed["properties"]["name"], serde_json::json!({"type": "string"}));
+    }
+
+    #[test]
+    fn close_schema_recurses_into_array_items() {
+        let closed = close_schema(&serde_json::json!({
+            "type": "array",
+            "items": {"type": "object", "properties": {}}
+        }))
+        .unwrap();
+        assert_eq!(closed["items"]["additionalProperties"], false);
+        assert!(closed.get("additionalProperties").is_none());
+    }
+
+    #[test]
+    fn close_schema_recurses_into_defs() {
+        let closed = close_schema(&serde_json::json!({
+            "$ref": "#/$defs/person",
+            "$defs": {"person": {"type": "object", "properties": {}}},
+            "definitions": {"pet": {"type": "object", "properties": {}}}
+        }))
+        .unwrap();
+        assert_eq!(closed["$defs"]["person"]["additionalProperties"], false);
+        assert_eq!(closed["definitions"]["pet"]["additionalProperties"], false);
+    }
+
+    #[test]
+    fn close_schema_recurses_into_any_of_and_all_of() {
+        let closed = close_schema(&serde_json::json!({
+            "anyOf": [{"type": "null"}, {"type": "object", "properties": {}}],
+            "allOf": [{"type": "object", "properties": {}}]
+        }))
+        .unwrap();
+        assert_eq!(closed["anyOf"][0], serde_json::json!({"type": "null"}));
+        assert_eq!(closed["anyOf"][1]["additionalProperties"], false);
+        assert_eq!(closed["allOf"][0]["additionalProperties"], false);
+    }
+
+    #[test]
+    fn close_schema_handles_nullable_object_type() {
+        let closed = close_schema(&serde_json::json!({
+            "type": ["object", "null"],
+            "properties": {}
+        }))
+        .unwrap();
+        assert_eq!(closed["additionalProperties"], false);
+    }
+
+    #[test]
+    fn close_schema_rejects_explicit_true_with_path() {
+        let err = close_schema(&serde_json::json!({
+            "type": "object",
+            "properties": {
+                "address": {"type": "object", "properties": {}, "additionalProperties": true}
+            }
+        }))
+        .unwrap_err();
+        assert!(matches!(err, LlmError::Config(_)));
+        assert!(
+            err.to_string().contains(
+                "schema at $.properties.address: additionalProperties must be false or omitted"
+            ),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn close_schema_rejects_subschema_value() {
+        let err = close_schema(&serde_json::json!({
+            "type": "array",
+            "items": {"type": "object", "additionalProperties": {"type": "string"}}
+        }))
+        .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("schema at $.items: additionalProperties must be false or omitted"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn close_schema_ignores_property_named_additional_properties() {
+        let schema = serde_json::json!({
+            "type": "object",
+            "properties": {"additionalProperties": {"type": "string"}},
+            "additionalProperties": false
+        });
+        assert_eq!(close_schema(&schema).unwrap(), schema);
     }
 }
