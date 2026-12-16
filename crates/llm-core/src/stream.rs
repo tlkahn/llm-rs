@@ -11,7 +11,36 @@ pub enum Chunk {
     ToolCallStart { name: String, id: Option<String> },
     ToolCallDelta { content: String },
     Usage(Usage),
+    /// Why the model stopped generating. Sent at most once per response.
+    Stop(StopReason),
     Done,
+}
+
+/// Provider-neutral reason a response ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StopReason {
+    EndTurn,
+    ToolUse,
+    /// The output token limit or the context window cut the reply off.
+    MaxTokens,
+    /// The model declined to answer.
+    Refusal,
+    /// A reason this crate does not know, verbatim from the provider.
+    Other(String),
+}
+
+impl StopReason {
+    /// Stable name used in JSON output, the subprocess protocol and the
+    /// bindings.
+    pub fn as_str(&self) -> &str {
+        match self {
+            StopReason::EndTurn => "end_turn",
+            StopReason::ToolUse => "tool_use",
+            StopReason::MaxTokens => "max_tokens",
+            StopReason::Refusal => "refusal",
+            StopReason::Other(reason) => reason,
+        }
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -80,6 +109,14 @@ pub fn collect_usage(chunks: &[Chunk]) -> Option<Usage> {
         } else {
             None
         }
+    })
+}
+
+/// Extract the last stop reason, if any.
+pub fn collect_stop_reason(chunks: &[Chunk]) -> Option<StopReason> {
+    chunks.iter().rev().find_map(|c| match c {
+        Chunk::Stop(reason) => Some(reason.clone()),
+        _ => None,
     })
 }
 
@@ -262,5 +299,26 @@ mod tests {
     fn collect_usage_returns_none_when_absent() {
         let chunks = vec![Chunk::Text("Hi".into()), Chunk::Done];
         assert!(collect_usage(&chunks).is_none());
+    }
+
+    #[test]
+    fn collect_stop_reason_returns_last() {
+        let chunks = vec![
+            Chunk::Stop(StopReason::ToolUse),
+            Chunk::Text("hi".into()),
+            Chunk::Stop(StopReason::MaxTokens),
+            Chunk::Done,
+        ];
+        assert_eq!(collect_stop_reason(&chunks), Some(StopReason::MaxTokens));
+        assert_eq!(collect_stop_reason(&[Chunk::Done]), None);
+    }
+
+    #[test]
+    fn stop_reason_as_str_is_snake_case() {
+        assert_eq!(StopReason::EndTurn.as_str(), "end_turn");
+        assert_eq!(StopReason::ToolUse.as_str(), "tool_use");
+        assert_eq!(StopReason::MaxTokens.as_str(), "max_tokens");
+        assert_eq!(StopReason::Refusal.as_str(), "refusal");
+        assert_eq!(StopReason::Other("pause_turn".into()).as_str(), "pause_turn");
     }
 }

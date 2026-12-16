@@ -71,7 +71,8 @@ impl From<&Chunk> for ProtocolChunk {
                 input: usage.input,
                 output: usage.output,
             },
-            Chunk::Done => ProtocolChunk::Done {},
+            // Placeholder until the wire protocol gains a stop chunk.
+            Chunk::Stop(_) | Chunk::Done => ProtocolChunk::Done {},
         }
     }
 }

@@ -23,7 +23,10 @@ pub use error::{LlmError, Result};
 pub use retry::RetryConfig;
 pub use provider::Provider;
 pub use schema::{close_schema, multi_schema, parse_schema_dsl};
-pub use stream::{Chunk, ResponseStream, collect_text, collect_tool_calls, collect_usage};
+pub use stream::{
+    Chunk, ResponseStream, StopReason, collect_stop_reason, collect_text, collect_tool_calls,
+    collect_usage,
+};
 pub use tools::BuiltinToolRegistry;
 pub use types::{
     Attachment, AttachmentSource, DEFAULT_IMAGE_MIME_TYPES, Message, ModelInfo, Options, Prompt,
