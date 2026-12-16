@@ -33,6 +33,10 @@ impl Provider for RetryProvider<'_> {
         self.inner.key_env_var()
     }
 
+    fn validate(&self, model: &str, prompt: &Prompt) -> Result<()> {
+        self.inner.validate(model, prompt)
+    }
+
     async fn execute(
         &self,
         model: &str,
