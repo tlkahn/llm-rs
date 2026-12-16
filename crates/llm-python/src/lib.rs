@@ -31,57 +31,10 @@ use crate::tools::{PyToolRegistry, ToolDecorator};
 
 const PY_PKG_VERSION: &str = env!("CARGO_PKG_VERSION");
 
-enum ProviderImpl {
-    OpenAi(OpenAiProvider),
-    Anthropic(AnthropicProvider),
-}
-
-impl ProviderImpl {
-    async fn execute(
-        &self,
-        model: &str,
-        prompt: &Prompt,
-        key: Option<&str>,
-        stream: bool,
-    ) -> llm_core::Result<llm_core::stream::ResponseStream> {
-        match self {
-            ProviderImpl::OpenAi(p) => p.execute(model, prompt, key, stream).await,
-            ProviderImpl::Anthropic(p) => p.execute(model, prompt, key, stream).await,
-        }
-    }
-}
-
-#[async_trait::async_trait]
-impl Provider for ProviderImpl {
-    fn id(&self) -> &str {
-        match self {
-            ProviderImpl::OpenAi(p) => p.id(),
-            ProviderImpl::Anthropic(p) => p.id(),
-        }
-    }
-
-    fn models(&self) -> Vec<llm_core::types::ModelInfo> {
-        match self {
-            ProviderImpl::OpenAi(p) => p.models(),
-            ProviderImpl::Anthropic(p) => p.models(),
-        }
-    }
-
-    async fn execute(
-        &self,
-        model: &str,
-        prompt: &Prompt,
-        key: Option<&str>,
-        stream: bool,
-    ) -> llm_core::Result<llm_core::stream::ResponseStream> {
-        ProviderImpl::execute(self, model, prompt, key, stream).await
-    }
-}
-
 #[pyclass]
 pub struct LlmClient {
     runtime: tokio::runtime::Runtime,
-    provider: ProviderImpl,
+    provider: Box<dyn Provider>,
     model: String,
     api_key: String,
     registry: PyToolRegistry,
@@ -126,12 +79,12 @@ impl LlmClient {
             None => model.starts_with("claude"),
         };
 
-        let provider_impl = if is_anthropic {
+        let provider_impl: Box<dyn Provider> = if is_anthropic {
             let base = base_url.unwrap_or("https://api.anthropic.com");
-            ProviderImpl::Anthropic(AnthropicProvider::new(base))
+            Box::new(AnthropicProvider::new(base))
         } else {
             let base = base_url.unwrap_or("https://api.openai.com");
-            ProviderImpl::OpenAi(OpenAiProvider::new(base))
+            Box::new(OpenAiProvider::new(base))
         };
 
         let log_store_arc: Option<Arc<llm_store::LogStore>> = if let Some(ls) = log_store {
@@ -246,7 +199,7 @@ impl LlmClient {
                     }
                 }
             };
-            let retry = RetryProvider::new(&self.provider, self.retry_config.clone());
+            let retry = RetryProvider::new(self.provider.as_ref(), self.retry_config.clone());
             chain(
                 &retry,
                 &self.model,
@@ -316,7 +269,7 @@ impl LlmClient {
 
         let result: llm_core::Result<ChainResult> = self.runtime.block_on(async {
             let mut on_chunk = |_: &Chunk| {};
-            let retry = RetryProvider::new(&self.provider, effective_retry);
+            let retry = RetryProvider::new(self.provider.as_ref(), effective_retry);
             chain(
                 &retry,
                 &model,
@@ -369,7 +322,7 @@ impl LlmClient {
                     let _ = cb.call1(py, (obj,));
                 }
             };
-            let retry = RetryProvider::new(&self.provider, self.retry_config.clone());
+            let retry = RetryProvider::new(self.provider.as_ref(), self.retry_config.clone());
             chain(
                 &retry,
                 &self.model,
@@ -413,7 +366,7 @@ impl LlmClient {
                         let _ = tx_clone.send(Some(t.clone()));
                     }
                 };
-                let retry = RetryProvider::new(&self.provider, self.retry_config.clone());
+                let retry = RetryProvider::new(self.provider.as_ref(), self.retry_config.clone());
                 chain(
                     &retry,
                     &self.model,
@@ -434,7 +387,7 @@ impl LlmClient {
         } else {
             // No-tool path: stream directly via spawned task.
             let stream_res = self.runtime.block_on(async {
-                let retry = RetryProvider::new(&self.provider, self.retry_config.clone());
+                let retry = RetryProvider::new(self.provider.as_ref(), self.retry_config.clone());
                 retry
                     .execute(&self.model, &prompt, Some(&self.api_key), true)
                     .await
@@ -548,7 +501,7 @@ impl LlmClient {
         let start = Instant::now();
         let result: llm_core::Result<(Vec<Chunk>, Option<Usage>)> =
             self.runtime.block_on(async {
-                let retry = RetryProvider::new(&self.provider, self.retry_config.clone());
+                let retry = RetryProvider::new(self.provider.as_ref(), self.retry_config.clone());
                 let stream = retry
                     .execute(&self.model, &prompt, Some(&self.api_key), false)
                     .await?;
@@ -593,7 +546,7 @@ impl LlmClient {
         let options = prompt.options.clone();
         let result: llm_core::Result<ChainResult> = self.runtime.block_on(async {
             let mut on_chunk = |_: &Chunk| {};
-            let retry = RetryProvider::new(&self.provider, self.retry_config.clone());
+            let retry = RetryProvider::new(self.provider.as_ref(), self.retry_config.clone());
             chain(
                 &retry,
                 &self.model,
@@ -646,7 +599,7 @@ impl LlmClient {
         let start = Instant::now();
         let result: llm_core::Result<ChainResult> = self.runtime.block_on(async {
             let mut on_chunk = |_: &Chunk| {};
-            let retry = RetryProvider::new(&self.provider, self.retry_config.clone());
+            let retry = RetryProvider::new(self.provider.as_ref(), self.retry_config.clone());
             chain(
                 &retry,
                 &self.model,
@@ -690,7 +643,7 @@ impl LlmClient {
                     let _ = cb.call1(py, (t.clone(),));
                 }
             };
-            let retry = RetryProvider::new(&self.provider, self.retry_config.clone());
+            let retry = RetryProvider::new(self.provider.as_ref(), self.retry_config.clone());
             chain(
                 &retry,
                 &self.model,
@@ -871,4 +824,59 @@ fn llm_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyAgentConfig>()?;
     m.add_function(wrap_pyfunction!(parse_schema_dsl, m)?)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn client(model: &str) -> LlmClient {
+        LlmClient::new("key", model, None, None, None, None, 5, 0, 1, 1, false).unwrap()
+    }
+
+    /// A provider whose `validate` rejects every prompt.
+    struct RejectAll;
+
+    #[async_trait::async_trait]
+    impl Provider for RejectAll {
+        fn id(&self) -> &str {
+            "mock"
+        }
+        fn models(&self) -> Vec<llm_core::types::ModelInfo> {
+            vec![]
+        }
+        fn validate(&self, model: &str, _prompt: &Prompt) -> llm_core::Result<()> {
+            Err(llm_core::LlmError::Config(format!("{model} rejected")))
+        }
+        async fn execute(
+            &self,
+            _model: &str,
+            _prompt: &Prompt,
+            _key: Option<&str>,
+            _stream: bool,
+        ) -> llm_core::Result<llm_core::stream::ResponseStream> {
+            unreachable!("validate only")
+        }
+    }
+
+    #[test]
+    fn client_provider_reports_its_key() {
+        for (model, key) in [("gpt-4o-mini", "openai"), ("claude-haiku-4-5", "anthropic")] {
+            let client = client(model);
+            let retry = RetryProvider::new(client.provider.as_ref(), RetryConfig::default());
+            assert_eq!(retry.needs_key(), Some(key));
+        }
+    }
+
+    #[test]
+    fn client_retry_forwards_validate() {
+        let mut client = client("gpt-4o-mini");
+        client.provider = Box::new(RejectAll);
+        let retry = RetryProvider::new(client.provider.as_ref(), RetryConfig::default());
+        let result = retry.validate("some-model", &Prompt::new("test"));
+        assert_eq!(
+            result.err().map(|e| e.to_string()).as_deref(),
+            Some("config error: some-model rejected")
+        );
+    }
 }
