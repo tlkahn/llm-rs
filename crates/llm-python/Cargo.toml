@@ -2,6 +2,7 @@
 name = "llm-python"
 version = "0.11.0"
 edition = "2024"
+rust-version = "1.91"
 
 [lib]
 name = "llm_rs"
