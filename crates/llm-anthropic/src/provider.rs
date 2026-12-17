@@ -15,6 +15,14 @@ use crate::types::{
 const DEFAULT_MAX_TOKENS: u64 = 32_000;
 const ANTHROPIC_VERSION: &str = "2023-06-01";
 
+/// Models that reject any `temperature` other than 1.
+const FIXED_TEMPERATURE_MODELS: &[&str] = &[
+    "claude-haiku-5-5",
+    "claude-sonnet-5-5",
+    "claude-opus-5-5",
+    "claude-fable-5-2",
+];
+
 pub struct AnthropicProvider {
     base_url: String,
     client: Client,
@@ -73,6 +81,20 @@ impl Provider for AnthropicProvider {
         Some("ANTHROPIC_API_KEY")
     }
 
+    fn validate(&self, model: &str, prompt: &Prompt) -> Result<()> {
+        if FIXED_TEMPERATURE_MODELS.contains(&model)
+            && let Some(temperature) = prompt.options.get("temperature")
+            && !temperature.is_null()
+            && temperature.as_f64() != Some(1.0)
+        {
+            return Err(LlmError::Model(format!(
+                "{model} only accepts temperature 1 (got {temperature}). \
+                 Remove the temperature option."
+            )));
+        }
+        Ok(())
+    }
+
     async fn execute(
         &self,
         model: &str,
@@ -80,6 +102,8 @@ impl Provider for AnthropicProvider {
         key: Option<&str>,
         stream: bool,
     ) -> Result<ResponseStream> {
+        self.validate(model, prompt)?;
+
         let key = key.ok_or_else(|| {
             LlmError::NeedsKey(
                 "No key found - set one with 'llm keys set anthropic' or export ANTHROPIC_API_KEY"
@@ -794,6 +818,82 @@ data: {{\"type\":\"message_stop\"}}\n\n"
         let prompt = Prompt::new("Hi").with_option("max_tokens", serde_json::json!(50));
         let body = sent_body("claude-haiku-5-5", &prompt).await;
         assert_eq!(body["max_tokens"], 50);
+    }
+
+    // --- Temperature check ---
+
+    const NEW_MODELS: [&str; 4] =
+        ["claude-haiku-5-5", "claude-sonnet-5-5", "claude-opus-5-5", "claude-fable-5-2"];
+
+    fn prompt_with_temperature(value: serde_json::Value) -> Prompt {
+        Prompt::new("Hi").with_option("temperature", value)
+    }
+
+    #[test]
+    fn validate_rejects_temperature_on_new_models() {
+        let p = make_provider("http://unused");
+        for model in NEW_MODELS {
+            let result = p.validate(model, &prompt_with_temperature(serde_json::json!(0.5)));
+            assert!(matches!(result, Err(LlmError::Model(_))), "{model}: {result:?}");
+            assert_eq!(
+                result.unwrap_err().to_string(),
+                format!(
+                    "model error: {model} only accepts temperature 1 (got 0.5). \
+                     Remove the temperature option."
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn validate_rejects_non_numeric_temperature() {
+        let p = make_provider("http://unused");
+        let result =
+            p.validate("claude-haiku-5-5", &prompt_with_temperature(serde_json::json!("hot")));
+        assert!(matches!(result, Err(LlmError::Model(_))), "{result:?}");
+    }
+
+    #[test]
+    fn validate_allows_temperature_one_on_new_models() {
+        let p = make_provider("http://unused");
+        for model in NEW_MODELS {
+            for value in [serde_json::json!(1), serde_json::json!(1.0)] {
+                let result = p.validate(model, &prompt_with_temperature(value));
+                assert!(result.is_ok(), "{model}: {result:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn validate_allows_any_temperature_on_older_models() {
+        let p = make_provider("http://unused");
+        for model in ["claude-opus-4-6", "claude-sonnet-4-6", "claude-haiku-4-5"] {
+            let result = p.validate(model, &prompt_with_temperature(serde_json::json!(0.5)));
+            assert!(result.is_ok(), "{model}: {result:?}");
+        }
+    }
+
+    #[test]
+    fn validate_treats_null_temperature_as_unset() {
+        let p = make_provider("http://unused");
+        let result =
+            p.validate("claude-haiku-5-5", &prompt_with_temperature(serde_json::Value::Null));
+        assert!(result.is_ok(), "{result:?}");
+    }
+
+    #[tokio::test]
+    async fn execute_rejects_temperature_without_sending_request() {
+        let server = ok_server().await;
+        let result = make_provider(&server.uri())
+            .execute(
+                "claude-opus-5-5",
+                &prompt_with_temperature(serde_json::json!(0.5)),
+                Some("sk-test"),
+                false,
+            )
+            .await;
+        assert_eq!(server.received_requests().await.unwrap().len(), 0);
+        assert!(matches!(result.err(), Some(LlmError::Model(_))));
     }
 
     // --- Tool calling tests ---
