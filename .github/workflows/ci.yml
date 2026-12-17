@@ -29,6 +29,24 @@ jobs:
       - name: Test
         run: cargo test --workspace --locked --no-fail-fast
 
+  msrv:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      # Read the version from Cargo.toml so the two cannot drift apart.
+      - name: Install the declared minimum Rust
+        run: |
+          msrv=$(sed -n 's/^rust-version = "\(.*\)"$/\1/p' Cargo.toml)
+          rustup toolchain install "$msrv" --profile minimal
+          rustup default "$msrv"
+
+      - name: Check
+        run: cargo check --workspace --all-targets --locked
+
   # The workspace excludes these crates. Run on every pull request: a change to
   # the root manifest or a shared crate can also make their lockfiles stale.
   bindings:
