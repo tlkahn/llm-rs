@@ -935,7 +935,6 @@ dependencies = [
  "rustyline",
  "serde",
  "serde_json",
- "temp-env",
  "tempfile",
  "tokio",
  "tokio-stream",
