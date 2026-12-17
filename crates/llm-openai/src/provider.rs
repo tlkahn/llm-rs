@@ -15,6 +15,13 @@ use crate::types::{
 /// Listed models that cannot use tools over Chat Completions.
 const TOOLLESS_MODELS: &[&str] = &["gpt-6.1-terra", "gpt-6.2-sol", "gpt-6.3-astra"];
 
+/// Which field carries the `max_tokens` option. GPT-6 models reject the older
+/// `max_tokens`, while many compatible servers know only that one, so every
+/// other model keeps it.
+fn uses_max_completion_tokens(model: &str) -> bool {
+    model.starts_with("gpt-6")
+}
+
 fn map_finish_reason(reason: &str) -> StopReason {
     match reason {
         "stop" => StopReason::EndTurn,
@@ -172,13 +179,15 @@ impl Provider for OpenAiProvider {
             },
         });
 
+        let max_tokens = prompt.options.get("max_tokens").and_then(|v| v.as_u64());
         let mut request = ChatRequest {
             model: model.to_string(),
             messages,
             stream: Some(stream),
             stream_options: None,
             temperature: prompt.options.get("temperature").and_then(|v| v.as_f64()),
-            max_completion_tokens: prompt.options.get("max_tokens").and_then(|v| v.as_u64()),
+            max_tokens: max_tokens.filter(|_| !uses_max_completion_tokens(model)),
+            max_completion_tokens: max_tokens.filter(|_| uses_max_completion_tokens(model)),
             // Luna only accepts tools over Chat Completions with reasoning off.
             reasoning_effort: (model == "gpt-6-luna" && tools.is_some()).then_some("none"),
             tools,
@@ -1207,9 +1216,21 @@ data: [DONE]\n\n";
     #[tokio::test]
     async fn max_tokens_option_sent_as_max_completion_tokens() {
         let prompt = Prompt::new("Hi").with_option("max_tokens", serde_json::json!(50));
-        let body = sent_body("gpt-6-luna", &prompt).await;
-        assert_eq!(body["max_completion_tokens"], 50);
-        assert!(body.get("max_tokens").is_none());
+        for model in ["gpt-6-luna", "gpt-6.1-terra", "gpt-6.2-sol", "gpt-6.3-astra", "gpt-6-unlisted"] {
+            let body = sent_body(model, &prompt).await;
+            assert_eq!(body["max_completion_tokens"], 50, "{model}");
+            assert!(body.get("max_tokens").is_none(), "{model}");
+        }
+    }
+
+    #[tokio::test]
+    async fn non_gpt6_models_keep_max_tokens() {
+        let prompt = Prompt::new("Hi").with_option("max_tokens", serde_json::json!(50));
+        for model in ["gpt-4o-mini", "qwen3-coder"] {
+            let body = sent_body(model, &prompt).await;
+            assert_eq!(body["max_tokens"], 50, "{model}");
+            assert!(body.get("max_completion_tokens").is_none(), "{model}");
+        }
     }
 
     fn prompt_with_tool() -> Prompt {
