@@ -11,7 +11,8 @@ use crate::types::{
     AnthropicTool, ErrorResponse, MessagesRequest, MessagesResponse, StreamEvent,
 };
 
-const DEFAULT_MAX_TOKENS: u64 = 4096;
+/// Generous because thinking counts toward the limit on the newer models.
+const DEFAULT_MAX_TOKENS: u64 = 32_000;
 const ANTHROPIC_VERSION: &str = "2023-06-01";
 
 pub struct AnthropicProvider {
@@ -44,29 +45,24 @@ impl Provider for AnthropicProvider {
             .iter()
             .map(|s| (*s).into())
             .collect();
-        vec![
-            ModelInfo {
-                id: "claude-opus-4-6".into(),
-                can_stream: true,
-                supports_tools: true,
-                supports_schema: true,
-                attachment_types: image_types.clone(),
-            },
-            ModelInfo {
-                id: "claude-sonnet-4-6".into(),
-                can_stream: true,
-                supports_tools: true,
-                supports_schema: true,
-                attachment_types: image_types.clone(),
-            },
-            ModelInfo {
-                id: "claude-haiku-4-5".into(),
-                can_stream: true,
-                supports_tools: true,
-                supports_schema: true,
-                attachment_types: image_types,
-            },
+        [
+            "claude-haiku-5-5",
+            "claude-sonnet-5-5",
+            "claude-opus-5-5",
+            "claude-fable-5-2",
+            "claude-opus-4-6",
+            "claude-sonnet-4-6",
+            "claude-haiku-4-5",
         ]
+        .into_iter()
+        .map(|id| ModelInfo {
+            id: id.into(),
+            can_stream: true,
+            supports_tools: true,
+            supports_schema: true,
+            attachment_types: image_types.clone(),
+        })
+        .collect()
     }
 
     fn needs_key(&self) -> Option<&str> {
@@ -380,14 +376,21 @@ mod tests {
     }
 
     #[test]
-    fn provider_lists_three_models() {
-        let p = make_provider("http://unused");
-        let models = p.models();
-        assert_eq!(models.len(), 3);
+    fn provider_lists_seven_models() {
+        let models = make_provider("http://unused").models();
         let ids: Vec<&str> = models.iter().map(|m| m.id.as_str()).collect();
-        assert!(ids.contains(&"claude-opus-4-6"));
-        assert!(ids.contains(&"claude-sonnet-4-6"));
-        assert!(ids.contains(&"claude-haiku-4-5"));
+        assert_eq!(
+            ids,
+            [
+                "claude-haiku-5-5",
+                "claude-sonnet-5-5",
+                "claude-opus-5-5",
+                "claude-fable-5-2",
+                "claude-opus-4-6",
+                "claude-sonnet-4-6",
+                "claude-haiku-4-5",
+            ]
+        );
         for model in &models {
             assert!(model.can_stream);
             assert!(model.supports_tools);
@@ -730,11 +733,67 @@ data: {{\"type\":\"message_stop\"}}\n\n"
         assert_eq!(messages[0].role, "user");
     }
 
-    // --- max_tokens defaults to 4096 ---
+    // --- Request helpers ---
 
-    #[test]
-    fn default_max_tokens_is_4096() {
-        assert_eq!(DEFAULT_MAX_TOKENS, 4096);
+    async fn json_server(body: serde_json::Value) -> MockServer {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/messages"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(body))
+            .mount(&server)
+            .await;
+        server
+    }
+
+    /// A server that answers with one assistant message.
+    async fn message_server(content: serde_json::Value, stop_reason: &str) -> MockServer {
+        json_server(serde_json::json!({
+            "id": "msg_1",
+            "type": "message",
+            "role": "assistant",
+            "model": "claude-haiku-5-5",
+            "content": content,
+            "stop_reason": stop_reason,
+            "usage": {"input_tokens": 1, "output_tokens": 1}
+        }))
+        .await
+    }
+
+    async fn ok_server() -> MockServer {
+        message_server(serde_json::json!([{"type": "text", "text": "ok"}]), "end_turn").await
+    }
+
+    /// Run one request to completion and return its chunks.
+    async fn run(server: &MockServer, model: &str, prompt: &Prompt, stream: bool) -> Vec<Chunk> {
+        make_provider(&server.uri())
+            .execute(model, prompt, Some("sk-test"), stream)
+            .await
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect()
+            .await
+    }
+
+    /// Send `prompt` and return the request body the server received.
+    async fn sent_body(model: &str, prompt: &Prompt) -> serde_json::Value {
+        let server = ok_server().await;
+        run(&server, model, prompt, false).await;
+        server.received_requests().await.unwrap()[0].body_json().unwrap()
+    }
+
+    // --- max_tokens ---
+
+    #[tokio::test]
+    async fn default_max_tokens_is_32000() {
+        let body = sent_body("claude-haiku-5-5", &Prompt::new("Hi")).await;
+        assert_eq!(body["max_tokens"], 32000);
+    }
+
+    #[tokio::test]
+    async fn max_tokens_option_overrides_default() {
+        let prompt = Prompt::new("Hi").with_option("max_tokens", serde_json::json!(50));
+        let body = sent_body("claude-haiku-5-5", &prompt).await;
+        assert_eq!(body["max_tokens"], 50);
     }
 
     // --- Tool calling tests ---

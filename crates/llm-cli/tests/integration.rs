@@ -625,13 +625,18 @@ fn exit_code_unknown_model() {
 #[test]
 fn models_list_includes_anthropic() {
     let dir = TempDir::new().unwrap();
-    llm_with_dir(&dir)
-        .args(["models", "list"])
-        .assert()
-        .success()
-        .stdout(predicate::str::contains("claude-opus-4-6"))
-        .stdout(predicate::str::contains("claude-sonnet-4-6"))
-        .stdout(predicate::str::contains("claude-haiku-4-5"));
+    let mut assert = llm_with_dir(&dir).args(["models", "list"]).assert().success();
+    for model in [
+        "claude-haiku-5-5",
+        "claude-sonnet-5-5",
+        "claude-opus-5-5",
+        "claude-fable-5-2",
+        "claude-opus-4-6",
+        "claude-sonnet-4-6",
+        "claude-haiku-4-5",
+    ] {
+        assert = assert.stdout(predicate::str::contains(model));
+    }
 }
 
 /// Returns a non-streaming Anthropic Messages API JSON body.
