@@ -238,6 +238,7 @@ pub async fn fetch_provider_key_info(
 
 #[cfg(test)]
 mod tests {
+    use super::super::test_util::write_script;
     use super::*;
     use tempfile::TempDir;
 
@@ -369,19 +370,13 @@ mod tests {
     #[tokio::test]
     async fn fetch_tool_schema_parses_valid_output() {
         let dir = TempDir::new().unwrap();
-        let script = dir.path().join("llm-tool-upper");
-        std::fs::write(
-            &script,
+        let script = write_script(
+            dir.path(),
+            "llm-tool-upper",
             r#"#!/bin/sh
 echo '{"name":"upper","description":"Uppercase text","input_schema":{"type":"object","properties":{"text":{"type":"string"}},"required":["text"]}}'
 "#,
-        )
-        .unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
+        );
 
         let tool = fetch_tool_schema(&script, std::time::Duration::from_secs(5))
             .await
@@ -394,13 +389,7 @@ echo '{"name":"upper","description":"Uppercase text","input_schema":{"type":"obj
     #[tokio::test]
     async fn fetch_tool_schema_error_on_invalid_json() {
         let dir = TempDir::new().unwrap();
-        let script = dir.path().join("llm-tool-bad");
-        std::fs::write(&script, "#!/bin/sh\necho 'not json'").unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
+        let script = write_script(dir.path(), "llm-tool-bad", "#!/bin/sh\necho 'not json'");
 
         let result = fetch_tool_schema(&script, std::time::Duration::from_secs(5)).await;
         assert!(result.is_err());
@@ -409,13 +398,7 @@ echo '{"name":"upper","description":"Uppercase text","input_schema":{"type":"obj
     #[tokio::test]
     async fn fetch_tool_schema_error_on_nonzero_exit() {
         let dir = TempDir::new().unwrap();
-        let script = dir.path().join("llm-tool-fail");
-        std::fs::write(&script, "#!/bin/sh\nexit 1").unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
+        let script = write_script(dir.path(), "llm-tool-fail", "#!/bin/sh\nexit 1");
 
         let result = fetch_tool_schema(&script, std::time::Duration::from_secs(5)).await;
         assert!(result.is_err());
@@ -424,13 +407,7 @@ echo '{"name":"upper","description":"Uppercase text","input_schema":{"type":"obj
     #[tokio::test]
     async fn fetch_tool_schema_error_on_timeout() {
         let dir = TempDir::new().unwrap();
-        let script = dir.path().join("llm-tool-slow");
-        std::fs::write(&script, "#!/bin/sh\nsleep 10").unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
+        let script = write_script(dir.path(), "llm-tool-slow", "#!/bin/sh\nsleep 10");
 
         let result =
             fetch_tool_schema(&script, std::time::Duration::from_millis(100)).await;
@@ -442,13 +419,7 @@ echo '{"name":"upper","description":"Uppercase text","input_schema":{"type":"obj
     #[tokio::test]
     async fn fetch_provider_id_returns_trimmed_string() {
         let dir = TempDir::new().unwrap();
-        let script = dir.path().join("llm-provider-test");
-        std::fs::write(&script, "#!/bin/sh\necho '  ollama  '").unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
+        let script = write_script(dir.path(), "llm-provider-test", "#!/bin/sh\necho '  ollama  '");
 
         let id = fetch_provider_id(&script, std::time::Duration::from_secs(5))
             .await
@@ -459,19 +430,13 @@ echo '{"name":"upper","description":"Uppercase text","input_schema":{"type":"obj
     #[tokio::test]
     async fn fetch_provider_models_parses_json_array() {
         let dir = TempDir::new().unwrap();
-        let script = dir.path().join("llm-provider-test");
-        std::fs::write(
-            &script,
+        let script = write_script(
+            dir.path(),
+            "llm-provider-test",
             r#"#!/bin/sh
 echo '[{"id":"llama3","can_stream":true,"supports_tools":false,"supports_schema":false,"attachment_types":[]}]'
 "#,
-        )
-        .unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
+        );
 
         let models = fetch_provider_models(&script, std::time::Duration::from_secs(5))
             .await
@@ -484,19 +449,13 @@ echo '[{"id":"llama3","can_stream":true,"supports_tools":false,"supports_schema"
     #[tokio::test]
     async fn fetch_provider_key_info_parses() {
         let dir = TempDir::new().unwrap();
-        let script = dir.path().join("llm-provider-test");
-        std::fs::write(
-            &script,
+        let script = write_script(
+            dir.path(),
+            "llm-provider-test",
             r#"#!/bin/sh
 echo '{"needed":true,"env_var":"OLLAMA_KEY"}'
 "#,
-        )
-        .unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
+        );
 
         let info = fetch_provider_key_info(&script, std::time::Duration::from_secs(5))
             .await
