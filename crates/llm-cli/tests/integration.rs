@@ -726,6 +726,51 @@ async fn prompt_anthropic_streaming() {
         .stdout(predicate::str::contains("Hello world"));
 }
 
+#[tokio::test]
+async fn prompt_schema_with_tool_prints_only_json() {
+    let server = MockServer::start().await;
+    let dir = TempDir::new().unwrap();
+
+    let mut tool_call = anthropic_non_streaming_body("Let me check the version.");
+    tool_call["stop_reason"] = "tool_use".into();
+    tool_call["content"].as_array_mut().unwrap().push(serde_json::json!({
+        "type": "tool_use", "id": "toolu_1", "name": "llm_version", "input": {}
+    }));
+
+    // The first request gets the tool call, the second one the JSON.
+    Mock::given(method("POST"))
+        .and(match_path("/v1/messages"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(tool_call))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(match_path("/v1/messages"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(anthropic_non_streaming_body(r#"{"version":"1.2.3"}"#)),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let output = llm_with_dir(&dir)
+        .args([
+            "prompt", "--no-stream", "-n", "-m", "claude-haiku-5-5", "-T", "llm_version",
+            "--schema", "version str", "What version?",
+        ])
+        .env("ANTHROPIC_BASE_URL", server.uri())
+        .env("ANTHROPIC_API_KEY", "sk-ant-test")
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+
+    let json: serde_json::Value = serde_json::from_slice(&output).unwrap();
+    assert_eq!(json, serde_json::json!({"version": "1.2.3"}));
+}
+
 // ==========================================================================
 // Cycle 12: Logging integration
 // ==========================================================================

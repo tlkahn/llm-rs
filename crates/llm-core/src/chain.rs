@@ -137,7 +137,11 @@ pub struct ChainResult {
 /// - `chain_limit` iterations are reached
 /// - `budget` is exceeded (graceful stop after completing current iteration)
 ///
-/// `on_chunk` is called for every chunk from every iteration.
+/// `on_chunk` is called for every chunk from every iteration. The exception is
+/// a prompt with both a schema and tools: its text must be a single JSON
+/// document, so only the final iteration's text is kept in the output, and
+/// each iteration's chunks are passed on once it completes. The message history
+/// keeps all text.
 ///
 /// The chain accumulates a `Vec<Message>` across iterations so that each
 /// provider call sees the full conversation history (user, assistant+tools,
@@ -162,6 +166,9 @@ pub async fn chain(
     let mut cumulative_usage: Option<Usage> = None;
     let mut budget_exhausted = false;
     let mut stop_reason = None;
+    // With a schema the output must be one JSON document, so remarks the model
+    // makes before a tool call are kept out of it.
+    let final_text_only = initial_prompt.schema.is_some() && !initial_prompt.tools.is_empty();
 
     // Seed messages from initial prompt
     let mut messages: Vec<Message> = if initial_prompt.messages.is_empty() {
@@ -199,7 +206,9 @@ pub async fn chain(
 
         while let Some(result) = pinned.next().await {
             let chunk = result?;
-            on_chunk(&chunk);
+            if !final_text_only {
+                on_chunk(&chunk);
+            }
             iteration_chunks.push(chunk);
         }
 
@@ -227,6 +236,21 @@ pub async fn chain(
             (cum, None) => cum.clone(),
         };
 
+        // The budget and the usage that reached it.
+        let over_budget = budget
+            .zip(cumulative_usage.as_ref())
+            .filter(|(budget, used)| used.total() >= *budget);
+
+        // Whether more text can follow is only known once the reply is complete.
+        if final_text_only {
+            let is_final =
+                tool_calls.is_empty() || iteration == chain_limit || over_budget.is_some();
+            if !is_final {
+                iteration_chunks.retain(|c| !matches!(c, Chunk::Text(_)));
+            }
+            iteration_chunks.iter().for_each(&mut *on_chunk);
+        }
+
         if let Some(cb) = &mut on_event {
             cb(&ChainEvent::IterationEnd {
                 iteration,
@@ -246,14 +270,12 @@ pub async fn chain(
         }
 
         // Check budget after completing the iteration
-        if let (Some(b), Some(cum)) = (budget, &cumulative_usage)
-            && cum.total() >= b
-        {
+        if let Some((budget, used)) = over_budget {
             budget_exhausted = true;
             if let Some(cb) = &mut on_event {
                 cb(&ChainEvent::BudgetExhausted {
-                    cumulative_usage: cum.clone(),
-                    budget: b,
+                    cumulative_usage: used.clone(),
+                    budget,
                 });
             }
             break;
@@ -1469,5 +1491,88 @@ mod tests {
                 Chunk::Done,
             ]
         );
+    }
+
+    // --- Schema with tools ---
+
+    /// Text, then a tool call in the same reply. Uses 15 tokens.
+    fn text_then_tool_call(text: &str) -> Vec<Chunk> {
+        let mut chunks = tool_call_response_with_usage("test_tool", "tc_1", "{}", 10, 5);
+        chunks.insert(0, Chunk::Text(text.into()));
+        chunks
+    }
+
+    /// Run a chain with one tool. Returns the result and the text that
+    /// `on_chunk` saw.
+    async fn run_with_tool(
+        prompt: Prompt,
+        responses: Vec<Vec<Chunk>>,
+        chain_limit: usize,
+        budget: Option<u64>,
+    ) -> (ChainResult, String) {
+        let provider = MockProvider::new(responses);
+        let mut streamed = String::new();
+        let result = chain(
+            &provider, "mock-model", prompt.with_tools(vec![make_tool()]), None, false,
+            &MockExecutor, chain_limit,
+            &mut |c| {
+                if let Chunk::Text(t) = c {
+                    streamed.push_str(t);
+                }
+            },
+            None, budget, ParallelConfig::default(),
+        ).await.unwrap();
+        (result, streamed)
+    }
+
+    fn schema_prompt() -> Prompt {
+        Prompt::new("Go").with_schema(serde_json::json!({"type": "object"}))
+    }
+
+    #[tokio::test]
+    async fn chain_with_schema_returns_only_final_text() {
+        let responses = vec![text_then_tool_call("Let me check. "), text_response("{}")];
+        let (result, _) = run_with_tool(schema_prompt(), responses, 5, None).await;
+        assert_eq!(collect_text(&result.chunks), "{}");
+    }
+
+    #[tokio::test]
+    async fn chain_with_schema_streams_only_final_text() {
+        let responses = vec![text_then_tool_call("Let me check. "), text_response("{}")];
+        let (_, streamed) = run_with_tool(schema_prompt(), responses, 5, None).await;
+        assert_eq!(streamed, "{}");
+    }
+
+    #[tokio::test]
+    async fn chain_with_schema_keeps_early_text_in_history() {
+        let responses = vec![text_then_tool_call("Let me check. "), text_response("{}")];
+        let (result, _) = run_with_tool(schema_prompt(), responses, 5, None).await;
+        assert_eq!(result.messages[1].content, "Let me check. ");
+        assert_eq!(result.messages[1].tool_calls.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn chain_with_schema_keeps_text_at_chain_limit() {
+        let responses = vec![text_then_tool_call("first "), text_then_tool_call("last")];
+        let (result, streamed) = run_with_tool(schema_prompt(), responses, 2, None).await;
+        assert_eq!(collect_text(&result.chunks), "last");
+        assert_eq!(streamed, "last");
+    }
+
+    #[tokio::test]
+    async fn chain_with_schema_keeps_text_when_budget_runs_out() {
+        let responses = vec![text_then_tool_call("first "), text_then_tool_call("last")];
+        let (result, streamed) = run_with_tool(schema_prompt(), responses, 5, Some(20)).await;
+        assert!(result.budget_exhausted);
+        assert_eq!(collect_text(&result.chunks), "last");
+        assert_eq!(streamed, "last");
+    }
+
+    #[tokio::test]
+    async fn chain_without_schema_streams_text_from_every_iteration() {
+        let responses = vec![text_then_tool_call("Let me check. "), text_response("Done.")];
+        let (result, streamed) = run_with_tool(Prompt::new("Go"), responses, 5, None).await;
+        assert_eq!(collect_text(&result.chunks), "Let me check. Done.");
+        assert_eq!(streamed, "Let me check. Done.");
     }
 }
