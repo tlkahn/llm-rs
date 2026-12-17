@@ -2,7 +2,7 @@ use async_trait::async_trait;
 use futures::{SinkExt, StreamExt};
 use llm_core::stream::{Chunk, ResponseStream};
 use llm_core::types::{ModelInfo, Prompt, Usage};
-use llm_core::{LlmError, Provider, Result};
+use llm_core::{LlmError, Provider, Result, StopReason};
 use reqwest::Client;
 
 use crate::messages::build_messages;
@@ -11,6 +11,26 @@ use crate::types::{
     ChatRequest, ChatResponse, ChatTool, ChatToolFunction, ErrorResponse, JsonSchemaFormat,
     ResponseFormat, StreamOptions,
 };
+
+/// Listed models that cannot use tools over Chat Completions.
+const TOOLLESS_MODELS: &[&str] = &["gpt-6.1-terra", "gpt-6.2-sol", "gpt-6.3-astra"];
+
+/// Which field carries the `max_tokens` option. GPT-6 models reject the older
+/// `max_tokens`, while many compatible servers know only that one, so every
+/// other model keeps it.
+fn uses_max_completion_tokens(model: &str) -> bool {
+    model.starts_with("gpt-6")
+}
+
+fn map_finish_reason(reason: &str) -> StopReason {
+    match reason {
+        "stop" => StopReason::EndTurn,
+        "tool_calls" => StopReason::ToolUse,
+        "length" => StopReason::MaxTokens,
+        "content_filter" => StopReason::Refusal,
+        other => StopReason::Other(other.to_string()),
+    }
+}
 
 pub struct OpenAiProvider {
     base_url: String,
@@ -52,22 +72,23 @@ impl Provider for OpenAiProvider {
             .iter()
             .map(|s| (*s).into())
             .collect();
-        vec![
-            ModelInfo {
-                id: "gpt-4o".into(),
-                can_stream: true,
-                supports_tools: true,
-                supports_schema: true,
-                attachment_types: image_types.clone(),
-            },
-            ModelInfo {
-                id: "gpt-4o-mini".into(),
-                can_stream: true,
-                supports_tools: true,
-                supports_schema: true,
-                attachment_types: image_types,
-            },
+        [
+            "gpt-6-luna",
+            "gpt-6.1-terra",
+            "gpt-6.2-sol",
+            "gpt-6.3-astra",
+            "gpt-4o",
+            "gpt-4o-mini",
         ]
+        .into_iter()
+        .map(|id| ModelInfo {
+            id: id.into(),
+            can_stream: true,
+            supports_tools: !TOOLLESS_MODELS.contains(&id),
+            supports_schema: true,
+            attachment_types: image_types.clone(),
+        })
+        .collect()
     }
 
     fn needs_key(&self) -> Option<&str> {
@@ -78,6 +99,16 @@ impl Provider for OpenAiProvider {
         Some("OPENAI_API_KEY")
     }
 
+    fn validate(&self, model: &str, prompt: &Prompt) -> Result<()> {
+        if !prompt.tools.is_empty() && TOOLLESS_MODELS.contains(&model) {
+            return Err(LlmError::Model(format!(
+                "{model} does not support tools over Chat Completions. \
+                 Use gpt-6-luna, or see https://github.com/tlkahn/llm-rs/issues/2"
+            )));
+        }
+        Ok(())
+    }
+
     async fn execute(
         &self,
         model: &str,
@@ -85,6 +116,8 @@ impl Provider for OpenAiProvider {
         key: Option<&str>,
         stream: bool,
     ) -> Result<ResponseStream> {
+        self.validate(model, prompt)?;
+
         let key = key.ok_or_else(|| {
             LlmError::NeedsKey(
                 "No key found - set one with 'llm keys set openai' or export OPENAI_API_KEY"
@@ -136,23 +169,30 @@ impl Provider for OpenAiProvider {
             )
         };
 
+        let schema = prompt.schema.as_ref().map(llm_core::close_schema).transpose()?;
+        let response_format = schema.map(|schema| ResponseFormat {
+            format_type: "json_schema".into(),
+            json_schema: JsonSchemaFormat {
+                name: "output".into(),
+                strict: true,
+                schema,
+            },
+        });
+
+        let max_tokens = prompt.options.get("max_tokens").and_then(|v| v.as_u64());
         let mut request = ChatRequest {
             model: model.to_string(),
             messages,
             stream: Some(stream),
             stream_options: None,
             temperature: prompt.options.get("temperature").and_then(|v| v.as_f64()),
-            max_tokens: prompt.options.get("max_tokens").and_then(|v| v.as_u64()),
+            max_tokens: max_tokens.filter(|_| !uses_max_completion_tokens(model)),
+            max_completion_tokens: max_tokens.filter(|_| uses_max_completion_tokens(model)),
+            // Luna only accepts tools over Chat Completions with reasoning off.
+            reasoning_effort: (model == "gpt-6-luna" && tools.is_some()).then_some("none"),
             tools,
             tool_choice: None,
-            response_format: prompt.schema.as_ref().map(|schema| ResponseFormat {
-                format_type: "json_schema".into(),
-                json_schema: JsonSchemaFormat {
-                    name: "output".into(),
-                    strict: true,
-                    schema: schema.clone(),
-                },
-            }),
+            response_format,
         };
 
         if stream {
@@ -196,6 +236,8 @@ impl Provider for OpenAiProvider {
 
             let parse_future = async move {
                 let mut parser = SseParser::new();
+                let mut stop_reason = None;
+                let mut refused = false;
                 let mut byte_stream = std::pin::pin!(byte_stream);
                 while let Some(result) = byte_stream.next().await {
                     match result {
@@ -204,11 +246,21 @@ impl Provider for OpenAiProvider {
                             while let Some(event) = parser.next_event() {
                                 // Map StreamChunk → Chunk(s)
                                 for choice in &event.choices {
+                                    if let Some(reason) = &choice.finish_reason {
+                                        stop_reason = Some(map_finish_reason(reason));
+                                    }
                                     if let Some(content) = &choice.delta.content
                                         && !content.is_empty()
                                     {
                                         let _ =
                                             tx.send(Ok(Chunk::Text(content.clone()))).await;
+                                    }
+                                    if let Some(refusal) = &choice.delta.refusal
+                                        && !refusal.is_empty()
+                                    {
+                                        refused = true;
+                                        let _ =
+                                            tx.send(Ok(Chunk::Text(refusal.clone()))).await;
                                     }
                                     // Handle tool call deltas
                                     if let Some(tool_calls) = &choice.delta.tool_calls {
@@ -255,6 +307,13 @@ impl Provider for OpenAiProvider {
                         }
                     }
                 }
+                // A refusal still finishes with "stop", so it takes precedence.
+                if refused {
+                    stop_reason = Some(StopReason::Refusal);
+                }
+                if let Some(reason) = stop_reason {
+                    let _ = tx.send(Ok(Chunk::Stop(reason))).await;
+                }
                 let _ = tx.send(Ok(Chunk::Done)).await;
             };
 
@@ -275,6 +334,11 @@ impl Provider for OpenAiProvider {
                 serde_json::from_str(&body).map_err(|e| LlmError::Provider(e.to_string()))?;
 
             let mut chunks: Vec<std::result::Result<Chunk, LlmError>> = Vec::new();
+            let mut stop_reason = resp
+                .choices
+                .first()
+                .and_then(|c| c.finish_reason.as_deref())
+                .map(map_finish_reason);
 
             if let Some(choice) = resp.choices.first()
                 && let Some(msg) = &choice.message
@@ -284,6 +348,12 @@ impl Provider for OpenAiProvider {
                     if !text.is_empty() {
                         chunks.push(Ok(Chunk::Text(text)));
                     }
+                }
+                if let Some(refusal) = &msg.refusal
+                    && !refusal.is_empty()
+                {
+                    chunks.push(Ok(Chunk::Text(refusal.clone())));
+                    stop_reason = Some(StopReason::Refusal);
                 }
                 // Handle tool calls in non-streaming response
                 if let Some(tool_calls) = &msg.tool_calls {
@@ -297,6 +367,10 @@ impl Provider for OpenAiProvider {
                         }));
                     }
                 }
+            }
+
+            if let Some(reason) = stop_reason {
+                chunks.push(Ok(Chunk::Stop(reason)));
             }
 
             if let Some(usage) = &resp.usage {
@@ -318,6 +392,7 @@ impl Provider for OpenAiProvider {
 mod tests {
     use super::*;
     use futures::StreamExt;
+    use llm_core::collect_stop_reason;
     use wiremock::matchers::{header, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -337,7 +412,7 @@ mod tests {
     fn provider_lists_two_models() {
         let p = make_provider("http://unused");
         let models = p.models();
-        assert_eq!(models.len(), 2);
+        assert_eq!(models.len(), 6);
         let ids: Vec<&str> = models.iter().map(|m| m.id.as_str()).collect();
         assert!(ids.contains(&"gpt-4o"));
         assert!(ids.contains(&"gpt-4o-mini"));
@@ -1068,5 +1143,274 @@ data: [DONE]\n\n";
         // Verify no request was sent
         let received = server.received_requests().await.unwrap();
         assert!(received.is_empty());
+    }
+
+    // --- Current models (GPT-6) ---
+
+    #[test]
+    fn provider_lists_gpt6_models() {
+        let ids: Vec<String> = make_provider("http://unused")
+            .models()
+            .into_iter()
+            .map(|m| m.id)
+            .collect();
+        for id in ["gpt-6-luna", "gpt-6.1-terra", "gpt-6.2-sol", "gpt-6.3-astra"] {
+            assert!(ids.iter().any(|i| i == id), "{id} missing from {ids:?}");
+        }
+    }
+
+    #[test]
+    fn only_luna_supports_tools() {
+        let with_tools: Vec<String> = make_provider("http://unused")
+            .models()
+            .into_iter()
+            .filter(|m| m.supports_tools && m.id.starts_with("gpt-6"))
+            .map(|m| m.id)
+            .collect();
+        assert_eq!(with_tools, ["gpt-6-luna"]);
+    }
+
+    async fn json_server(body: serde_json::Value) -> MockServer {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(body))
+            .mount(&server)
+            .await;
+        server
+    }
+
+    /// A server that answers with one assistant message.
+    async fn message_server(message: serde_json::Value, finish_reason: &str) -> MockServer {
+        json_server(serde_json::json!({
+            "id": "1",
+            "model": "gpt-6-luna",
+            "choices": [{"index": 0, "message": message, "finish_reason": finish_reason}],
+            "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}
+        }))
+        .await
+    }
+
+    async fn ok_server() -> MockServer {
+        message_server(serde_json::json!({"role": "assistant", "content": "ok"}), "stop").await
+    }
+
+    /// Run one request to completion and return its chunks.
+    async fn run(server: &MockServer, model: &str, prompt: &Prompt, stream: bool) -> Vec<Chunk> {
+        make_provider(&server.uri())
+            .execute(model, prompt, Some("sk-test"), stream)
+            .await
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect()
+            .await
+    }
+
+    /// Send `prompt` and return the request body the server received.
+    async fn sent_body(model: &str, prompt: &Prompt) -> serde_json::Value {
+        let server = ok_server().await;
+        run(&server, model, prompt, false).await;
+        server.received_requests().await.unwrap()[0].body_json().unwrap()
+    }
+
+    #[tokio::test]
+    async fn max_tokens_option_sent_as_max_completion_tokens() {
+        let prompt = Prompt::new("Hi").with_option("max_tokens", serde_json::json!(50));
+        for model in ["gpt-6-luna", "gpt-6.1-terra", "gpt-6.2-sol", "gpt-6.3-astra", "gpt-6-unlisted"] {
+            let body = sent_body(model, &prompt).await;
+            assert_eq!(body["max_completion_tokens"], 50, "{model}");
+            assert!(body.get("max_tokens").is_none(), "{model}");
+        }
+    }
+
+    #[tokio::test]
+    async fn non_gpt6_models_keep_max_tokens() {
+        let prompt = Prompt::new("Hi").with_option("max_tokens", serde_json::json!(50));
+        for model in ["gpt-4o-mini", "qwen3-coder"] {
+            let body = sent_body(model, &prompt).await;
+            assert_eq!(body["max_tokens"], 50, "{model}");
+            assert!(body.get("max_completion_tokens").is_none(), "{model}");
+        }
+    }
+
+    fn prompt_with_tool() -> Prompt {
+        Prompt::new("Weather?").with_tools(vec![llm_core::Tool {
+            name: "get_weather".into(),
+            description: "Get weather".into(),
+            input_schema: serde_json::json!({"type": "object", "properties": {}}),
+        }])
+    }
+
+    #[tokio::test]
+    async fn luna_with_tools_sends_reasoning_effort_none() {
+        let body = sent_body("gpt-6-luna", &prompt_with_tool()).await;
+        assert_eq!(body["reasoning_effort"], "none");
+    }
+
+    #[tokio::test]
+    async fn luna_without_tools_omits_reasoning_effort() {
+        let body = sent_body("gpt-6-luna", &Prompt::new("Hi")).await;
+        assert!(body.get("reasoning_effort").is_none());
+    }
+
+    #[test]
+    fn validate_rejects_tools_on_terra_sol_astra() {
+        let p = make_provider("http://unused");
+        for model in ["gpt-6.1-terra", "gpt-6.2-sol", "gpt-6.3-astra"] {
+            let err = p.validate(model, &prompt_with_tool()).err().map(|e| e.to_string());
+            assert_eq!(
+                err,
+                Some(format!(
+                    "model error: {model} does not support tools over Chat Completions. \
+                     Use gpt-6-luna, or see https://github.com/tlkahn/llm-rs/issues/2"
+                ))
+            );
+            assert!(p.validate(model, &Prompt::new("Hi")).is_ok());
+        }
+        assert!(p.validate("gpt-6-luna", &prompt_with_tool()).is_ok());
+    }
+
+    #[tokio::test]
+    async fn execute_rejects_tools_without_sending_request() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&server)
+            .await;
+
+        let result = make_provider(&server.uri())
+            .execute("gpt-6.2-sol", &prompt_with_tool(), Some("sk-test"), true)
+            .await;
+
+        assert!(matches!(result.err(), Some(LlmError::Model(_))));
+        server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn unknown_model_with_tools_passes_through() {
+        // Compatible endpoints serve models this crate does not list.
+        let body = sent_body("qwen3-coder", &prompt_with_tool()).await;
+        assert_eq!(body["model"], "qwen3-coder");
+        assert_eq!(body["tools"][0]["function"]["name"], "get_weather");
+        assert!(body.get("reasoning_effort").is_none());
+    }
+
+    #[tokio::test]
+    async fn request_schema_is_closed() {
+        let prompt = Prompt::new("Hi").with_schema(serde_json::json!({
+            "type": "object",
+            "properties": {"address": {"type": "object", "properties": {}}}
+        }));
+        let body = sent_body("gpt-6-luna", &prompt).await;
+        let schema = &body["response_format"]["json_schema"]["schema"];
+        assert_eq!(schema["additionalProperties"], false);
+        assert_eq!(schema["properties"]["address"]["additionalProperties"], false);
+    }
+
+    #[tokio::test]
+    async fn non_streaming_length_maps_to_max_tokens() {
+        let message = serde_json::json!({"role": "assistant", "content": "cut"});
+        let server = message_server(message, "length").await;
+        let chunks = run(&server, "gpt-6-luna", &Prompt::new("Hi"), false).await;
+        assert_eq!(collect_stop_reason(&chunks), Some(StopReason::MaxTokens));
+    }
+
+    /// A server that streams one event per `(delta, finish_reason)` pair.
+    async fn delta_server(deltas: &[(serde_json::Value, Option<&str>)]) -> MockServer {
+        let mut sse = String::new();
+        for (delta, finish_reason) in deltas {
+            let data = serde_json::json!({
+                "id": "1",
+                "model": "gpt-6-luna",
+                "choices": [{"index": 0, "delta": delta, "finish_reason": finish_reason}]
+            });
+            sse.push_str(&format!("data: {data}\n\n"));
+        }
+        sse.push_str("data: [DONE]\n\n");
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(sse))
+            .mount(&server)
+            .await;
+        server
+    }
+
+    #[tokio::test]
+    async fn streaming_length_maps_to_max_tokens() {
+        let server = delta_server(&[
+            (serde_json::json!({"content": "cut"}), None),
+            (serde_json::json!({}), Some("length")),
+        ])
+        .await;
+        let chunks = run(&server, "gpt-6-luna", &Prompt::new("Hi"), true).await;
+        assert_eq!(
+            chunks,
+            vec![
+                Chunk::Text("cut".into()),
+                Chunk::Stop(StopReason::MaxTokens),
+                Chunk::Done,
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn content_filter_maps_to_refusal() {
+        let message = serde_json::json!({"role": "assistant", "content": ""});
+        let server = message_server(message, "content_filter").await;
+        let chunks = run(&server, "gpt-6-luna", &Prompt::new("Hi"), false).await;
+        assert_eq!(collect_stop_reason(&chunks), Some(StopReason::Refusal));
+    }
+
+    #[tokio::test]
+    async fn non_streaming_refusal_text_is_shown_and_marked() {
+        let message = serde_json::json!({
+            "role": "assistant", "content": null, "refusal": "I can't help with that."
+        });
+        let server = message_server(message, "stop").await;
+        let chunks = run(&server, "gpt-6-luna", &Prompt::new("Hi"), false).await;
+        assert_eq!(llm_core::collect_text(&chunks), "I can't help with that.");
+        assert_eq!(collect_stop_reason(&chunks), Some(StopReason::Refusal));
+    }
+
+    #[tokio::test]
+    async fn streaming_refusal_text_is_shown_and_marked() {
+        // The API reports a refusal in the delta but still finishes with "stop".
+        let server = delta_server(&[
+            (serde_json::json!({"refusal": "I can't "}), None),
+            (serde_json::json!({"refusal": "help."}), None),
+            (serde_json::json!({}), Some("stop")),
+        ])
+        .await;
+        let chunks = run(&server, "gpt-6-luna", &Prompt::new("Hi"), true).await;
+        assert_eq!(llm_core::collect_text(&chunks), "I can't help.");
+        assert_eq!(collect_stop_reason(&chunks), Some(StopReason::Refusal));
+    }
+
+    #[tokio::test]
+    async fn empty_refusal_is_not_a_refusal() {
+        let message = serde_json::json!({"role": "assistant", "content": "ok", "refusal": ""});
+        let server = message_server(message.clone(), "stop").await;
+        let chunks = run(&server, "gpt-6-luna", &Prompt::new("Hi"), false).await;
+        assert_eq!(collect_stop_reason(&chunks), Some(StopReason::EndTurn));
+
+        let server = delta_server(&[(message, None), (serde_json::json!({}), Some("stop"))]).await;
+        let chunks = run(&server, "gpt-6-luna", &Prompt::new("Hi"), true).await;
+        assert_eq!(collect_stop_reason(&chunks), Some(StopReason::EndTurn));
+    }
+
+    #[test]
+    fn official_provider_accepts_default_model() {
+        let model = llm_core::Config::default().default_model;
+        let result = make_provider("https://api.openai.com").validate(&model, &Prompt::new("Hi"));
+        assert!(result.is_ok(), "{result:?}");
+    }
+
+    #[test]
+    fn validate_allows_removed_model_on_custom_url() {
+        let p = make_provider("https://openrouter.ai/api");
+        assert!(p.validate("gpt-4o", &Prompt::new("Hi")).is_ok());
     }
 }

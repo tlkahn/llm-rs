@@ -15,6 +15,10 @@ pub struct ChatRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_tokens: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_completion_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub tools: Option<Vec<ChatTool>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_choice: Option<serde_json::Value>,
@@ -107,8 +111,16 @@ pub struct ChatResponse {
 #[derive(Debug, Deserialize)]
 pub struct Choice {
     pub index: u32,
-    pub message: Option<Message>,
+    pub message: Option<ResponseMessage>,
     pub finish_reason: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ResponseMessage {
+    pub content: Option<MessageContent>,
+    pub tool_calls: Option<Vec<MessageToolCall>>,
+    /// Set instead of `content` when the model declines to answer.
+    pub refusal: Option<String>,
 }
 
 // --- Streaming response ---
@@ -132,6 +144,7 @@ pub struct StreamChoice {
 pub struct Delta {
     pub role: Option<String>,
     pub content: Option<String>,
+    pub refusal: Option<String>,
     #[serde(default)]
     pub tool_calls: Option<Vec<DeltaToolCall>>,
 }
@@ -238,6 +251,8 @@ mod tests {
             stream_options: None,
             temperature: None,
             max_tokens: None,
+            max_completion_tokens: None,
+            reasoning_effort: None,
             tools: None,
             tool_choice: None,
             response_format: None,
@@ -262,6 +277,8 @@ mod tests {
             stream_options: None,
             temperature: Some(0.7),
             max_tokens: Some(100),
+            max_completion_tokens: None,
+            reasoning_effort: None,
             tools: None,
             tool_choice: None,
             response_format: None,
@@ -269,6 +286,7 @@ mod tests {
         let json = serde_json::to_value(&req).unwrap();
         assert_eq!(json["temperature"], 0.7);
         assert_eq!(json["max_tokens"], 100);
+        assert!(json.get("max_completion_tokens").is_none());
     }
 
     #[test]
@@ -282,6 +300,8 @@ mod tests {
             }),
             temperature: None,
             max_tokens: None,
+            max_completion_tokens: None,
+            reasoning_effort: None,
             tools: None,
             tool_choice: None,
             response_format: None,
@@ -449,6 +469,8 @@ mod tests {
             stream_options: None,
             temperature: None,
             max_tokens: None,
+            max_completion_tokens: None,
+            reasoning_effort: None,
             tools: Some(vec![ChatTool {
                 tool_type: "function".into(),
                 function: ChatToolFunction {
