@@ -604,4 +604,4 @@ Next up: Ollama provider, attachments, extract flags. See the Future Work sectio
 
 ## License
 
-GPLv3
+MIT
