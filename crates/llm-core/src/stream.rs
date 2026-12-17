@@ -73,6 +73,15 @@ pub fn collect_text(chunks: &[Chunk]) -> String {
     text
 }
 
+/// Parse a tool call's argument text. No text means no arguments, which
+/// providers and tools expect as an empty object.
+fn parse_arguments(text: &str) -> serde_json::Value {
+    if text.is_empty() {
+        return serde_json::json!({});
+    }
+    serde_json::from_str(text).unwrap_or_default()
+}
+
 /// Assemble tool calls from a sequence of ToolCallStart/ToolCallDelta chunks.
 pub fn collect_tool_calls(chunks: &[Chunk]) -> Vec<ToolCall> {
     let mut calls = Vec::new();
@@ -85,7 +94,7 @@ pub fn collect_tool_calls(chunks: &[Chunk]) -> Vec<ToolCall> {
             Chunk::ToolCallStart { name, id } => {
                 // Flush previous tool call if any
                 if let Some(prev_name) = current_name.take() {
-                    let arguments = serde_json::from_str(&current_args).unwrap_or_default();
+                    let arguments = parse_arguments(&current_args);
                     calls.push(ToolCall {
                         name: prev_name,
                         arguments,
@@ -104,7 +113,7 @@ pub fn collect_tool_calls(chunks: &[Chunk]) -> Vec<ToolCall> {
     }
     // Flush last tool call
     if let Some(name) = current_name {
-        let arguments = serde_json::from_str(&current_args).unwrap_or_default();
+        let arguments = parse_arguments(&current_args);
         calls.push(ToolCall {
             name,
             arguments,
@@ -265,6 +274,15 @@ mod tests {
         assert_eq!(calls[0].name, "search");
         assert_eq!(calls[0].tool_call_id.as_deref(), Some("tc_1"));
         assert_eq!(calls[0].arguments, serde_json::json!({"query": "rust"}));
+    }
+
+    #[test]
+    fn collect_tool_calls_without_arguments_yields_empty_objects() {
+        // Claude streams no argument text for a tool that takes none.
+        let start = |id: &str| Chunk::ToolCallStart { name: "now".into(), id: Some(id.into()) };
+        let calls = collect_tool_calls(&[start("tc_1"), start("tc_2"), Chunk::Done]);
+        let arguments: Vec<_> = calls.iter().map(|c| c.arguments.clone()).collect();
+        assert_eq!(arguments, [serde_json::json!({}), serde_json::json!({})]);
     }
 
     #[test]
