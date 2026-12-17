@@ -882,7 +882,7 @@ checksum = "47d9d19d1d6efa0109d2f65ff4c85cddd50bd572e5a00127ab10987290bcefae"
 
 [[package]]
 name = "llm-anthropic"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "async-trait",
  "futures",
@@ -899,7 +899,7 @@ dependencies = [
 
 [[package]]
 name = "llm-cmd"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "assert_cmd",
  "async-stream",
@@ -926,7 +926,7 @@ dependencies = [
 
 [[package]]
 name = "llm-core"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -944,7 +944,7 @@ dependencies = [
 
 [[package]]
 name = "llm-openai"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "async-trait",
  "futures",
@@ -961,7 +961,7 @@ dependencies = [
 
 [[package]]
 name = "llm-store"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "async-trait",
  "chrono",
