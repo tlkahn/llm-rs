@@ -2,7 +2,7 @@ use async_trait::async_trait;
 use futures::{SinkExt, StreamExt};
 use llm_core::stream::{Chunk, ResponseStream};
 use llm_core::types::{ModelInfo, Prompt, Usage};
-use llm_core::{LlmError, Provider, Result};
+use llm_core::{LlmError, Provider, Result, StopReason};
 use reqwest::Client;
 
 use crate::messages::build_messages;
@@ -23,6 +23,14 @@ const FIXED_TEMPERATURE_MODELS: &[&str] = &[
     "claude-opus-5-5",
     "claude-fable-5-2",
 ];
+
+fn map_stop_reason(reason: &str) -> StopReason {
+    match reason {
+        // The reply is cut off just as it is at the output limit.
+        "model_context_window_exceeded" => StopReason::MaxTokens,
+        other => StopReason::from(other),
+    }
+}
 
 pub struct AnthropicProvider {
     base_url: String,
@@ -265,17 +273,20 @@ impl Provider for AnthropicProvider {
                                                 .await;
                                         }
                                     }
-                                    StreamEvent::MessageDelta {
-                                        usage: Some(delta_usage),
-                                        ..
-                                    } => {
-                                        let _ = tx
-                                            .send(Ok(Chunk::Usage(Usage {
-                                                input: input_tokens,
-                                                output: Some(delta_usage.output_tokens),
-                                                details: None,
-                                            })))
-                                            .await;
+                                    StreamEvent::MessageDelta { delta, usage } => {
+                                        if let Some(usage) = usage {
+                                            let _ = tx
+                                                .send(Ok(Chunk::Usage(Usage {
+                                                    input: input_tokens,
+                                                    output: Some(usage.output_tokens),
+                                                    details: None,
+                                                })))
+                                                .await;
+                                        }
+                                        if let Some(reason) = &delta.stop_reason {
+                                            let reason = map_stop_reason(reason);
+                                            let _ = tx.send(Ok(Chunk::Stop(reason))).await;
+                                        }
                                     }
                                     _ => {}
                                 }
@@ -341,6 +352,10 @@ impl Provider for AnthropicProvider {
                 details: None,
             })));
 
+            if let Some(reason) = &resp.stop_reason {
+                chunks.push(Ok(Chunk::Stop(map_stop_reason(reason))));
+            }
+
             chunks.push(Ok(Chunk::Done));
 
             Ok(Box::pin(futures::stream::iter(chunks)))
@@ -352,6 +367,7 @@ impl Provider for AnthropicProvider {
 mod tests {
     use super::*;
     use futures::StreamExt;
+    use llm_core::collect_stop_reason;
     use wiremock::matchers::{header, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -906,6 +922,109 @@ data: {{\"type\":\"message_stop\"}}\n\n"
             .await;
         assert_eq!(server.received_requests().await.unwrap().len(), 0);
         assert!(matches!(result.err(), Some(LlmError::Model(_))));
+    }
+
+    // --- Stop reasons ---
+
+    #[tokio::test]
+    async fn non_streaming_max_tokens_is_reported() {
+        let content = serde_json::json!([{"type": "text", "text": "cut"}]);
+        let server = message_server(content, "max_tokens").await;
+        let chunks = run(&server, "claude-haiku-5-5", &Prompt::new("Hi"), false).await;
+        assert_eq!(collect_stop_reason(&chunks), Some(StopReason::MaxTokens));
+    }
+
+    #[tokio::test]
+    async fn streaming_max_tokens_is_reported() {
+        let server = sse_server(&[text_delta("cut"), message_delta("max_tokens")]).await;
+        let chunks = run(&server, "claude-haiku-5-5", &Prompt::new("Hi"), true).await;
+        assert_eq!(
+            chunks,
+            vec![
+                Chunk::Text("cut".into()),
+                Chunk::Usage(Usage { input: Some(5), output: Some(2), details: None }),
+                Chunk::Stop(StopReason::MaxTokens),
+                Chunk::Done,
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn streaming_stop_without_usage_is_reported() {
+        let delta = serde_json::json!({
+            "type": "message_delta", "delta": {"stop_reason": "end_turn"}
+        });
+        let server = sse_server(&[text_delta("ok"), delta]).await;
+        let chunks = run(&server, "claude-haiku-5-5", &Prompt::new("Hi"), true).await;
+        assert_eq!(collect_stop_reason(&chunks), Some(StopReason::EndTurn));
+    }
+
+    /// The stop reason each response path reports: `[non-streaming, streaming]`.
+    async fn reported_stop_reasons(stop_reason: &str) -> [Option<StopReason>; 2] {
+        let prompt = Prompt::new("Hi");
+        let server = message_server(serde_json::json!([]), stop_reason).await;
+        let whole = run(&server, "claude-haiku-5-5", &prompt, false).await;
+        let server = sse_server(&[message_delta(stop_reason)]).await;
+        let streamed = run(&server, "claude-haiku-5-5", &prompt, true).await;
+        [collect_stop_reason(&whole), collect_stop_reason(&streamed)]
+    }
+
+    #[tokio::test]
+    async fn context_window_exceeded_maps_to_max_tokens() {
+        assert_eq!(
+            reported_stop_reasons("model_context_window_exceeded").await,
+            [Some(StopReason::MaxTokens), Some(StopReason::MaxTokens)]
+        );
+    }
+
+    #[tokio::test]
+    async fn refusal_is_reported() {
+        assert_eq!(
+            reported_stop_reasons("refusal").await,
+            [Some(StopReason::Refusal), Some(StopReason::Refusal)]
+        );
+    }
+
+    #[tokio::test]
+    async fn non_streaming_thinking_blocks_are_ignored() {
+        let content = serde_json::json!([
+            {"type": "thinking", "thinking": "hmm", "signature": "sig"},
+            {"type": "text", "text": "ok"}
+        ]);
+        let server = message_server(content, "end_turn").await;
+        let chunks = run(&server, "claude-haiku-5-5", &Prompt::new("Hi"), false).await;
+        assert_eq!(
+            chunks,
+            vec![
+                Chunk::Text("ok".into()),
+                Chunk::Usage(Usage { input: Some(1), output: Some(1), details: None }),
+                Chunk::Stop(StopReason::EndTurn),
+                Chunk::Done,
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn streaming_thinking_blocks_are_ignored() {
+        let server = sse_server(&[
+            block_start(serde_json::json!({"type": "thinking", "thinking": "", "signature": ""})),
+            block_delta(serde_json::json!({"type": "thinking_delta", "thinking": "hmm"})),
+            block_delta(serde_json::json!({"type": "signature_delta", "signature": "sig"})),
+            block_start(serde_json::json!({"type": "text", "text": ""})),
+            text_delta("ok"),
+            message_delta("end_turn"),
+        ])
+        .await;
+        let chunks = run(&server, "claude-haiku-5-5", &Prompt::new("Hi"), true).await;
+        assert_eq!(
+            chunks,
+            vec![
+                Chunk::Text("ok".into()),
+                Chunk::Usage(Usage { input: Some(5), output: Some(2), details: None }),
+                Chunk::Stop(StopReason::EndTurn),
+                Chunk::Done,
+            ]
+        );
     }
 
     // --- Tool calling tests ---
