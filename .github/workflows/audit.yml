@@ -1,0 +1,44 @@
+name: Audit
+
+# Checks the lockfiles against the RustSec advisory database. The schedule
+# catches advisories published after a dependency was locked.
+on:
+  pull_request:
+    paths: ['**/Cargo.lock', '.github/workflows/audit.yml']
+  schedule:
+    - cron: '17 6 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Install cargo-audit
+        run: |
+          rustup toolchain install stable --profile minimal && rustup default stable
+          cargo install cargo-audit --version 0.23.0 --locked
+
+      - name: Workspace
+        run: cargo audit --file Cargo.lock
+
+      - name: WASM
+        if: ${{ !cancelled() }}
+        run: cargo audit --file crates/llm-wasm/Cargo.lock
+
+      # Both ignored advisories need pyo3 0.29. They affect
+      # PyString::from_object and PyCFunction::new_closure, which llm-python
+      # does not call. Drop the ignores when pyo3 is upgraded.
+      - name: Python
+        if: ${{ !cancelled() }}
+        run: >
+          cargo audit --file crates/llm-python/Cargo.lock
+          --ignore RUSTSEC-2025-0020
+          --ignore RUSTSEC-2026-0177

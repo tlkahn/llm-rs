@@ -211,23 +211,13 @@ impl Provider for SubprocessProvider {
 
 #[cfg(test)]
 mod tests {
+    use super::super::test_util::write_script;
     use super::*;
     use futures::StreamExt;
     use llm_core::{collect_text, collect_tool_calls, collect_usage};
 
-    fn make_provider_script(dir: &std::path::Path, name: &str, script: &str) -> PathBuf {
-        let path = dir.join(name);
-        std::fs::write(&path, script).unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
-        path
-    }
-
     fn make_echo_provider(dir: &std::path::Path) -> SubprocessProvider {
-        let script = make_provider_script(
+        let script = write_script(
             dir,
             "llm-provider-echo",
             r#"#!/bin/sh
@@ -351,7 +341,7 @@ fi
     #[tokio::test]
     async fn non_streaming_error_on_nonzero_exit() {
         let dir = tempfile::TempDir::new().unwrap();
-        let script = make_provider_script(
+        let script = write_script(
             dir.path(),
             "llm-provider-fail",
             "#!/bin/sh\necho 'provider error' >&2\nexit 1",
@@ -379,7 +369,7 @@ fi
     #[tokio::test]
     async fn streaming_malformed_jsonl() {
         let dir = tempfile::TempDir::new().unwrap();
-        let script = make_provider_script(
+        let script = write_script(
             dir.path(),
             "llm-provider-bad",
             "#!/bin/sh\nread _\necho 'not json'",
@@ -406,7 +396,7 @@ fi
     #[tokio::test]
     async fn non_streaming_with_tool_calls() {
         let dir = tempfile::TempDir::new().unwrap();
-        let script = make_provider_script(
+        let script = write_script(
             dir.path(),
             "llm-provider-tools",
             r#"#!/bin/sh
@@ -452,7 +442,7 @@ echo '{"text":"Let me search","tool_calls":[{"name":"search","arguments":{"query
     #[tokio::test]
     async fn streamed_stop_line_becomes_chunk() {
         let dir = tempfile::TempDir::new().unwrap();
-        let script = make_provider_script(
+        let script = write_script(
             dir.path(),
             "llm-provider-stream-stop",
             r#"#!/bin/sh
@@ -493,7 +483,7 @@ echo '{"type":"done"}'
     #[tokio::test]
     async fn provider_response_stop_reason_becomes_chunk() {
         let dir = tempfile::TempDir::new().unwrap();
-        let script = make_provider_script(
+        let script = write_script(
             dir.path(),
             "llm-provider-stop",
             "#!/bin/sh\nread _\necho '{\"text\":\"cut\",\"usage\":null,\"stop_reason\":\"max_tokens\"}'",

@@ -185,5 +185,5 @@ Phase 10 wrap later-stage features into `llm-wasm` + `llm-python` complete (v0.1
 - Errors: single `LlmError` enum in llm-core, `#[from]` for `io::Error`
 - Unit tests: inline `#[cfg(test)]` modules per source file
 - Integration tests: `tests/integration.rs` with `assert_cmd` for CLI, `wiremock` for HTTP mocking
-- Test isolation: `LLM_USER_PATH` for filesystem, `OPENAI_BASE_URL`/`ANTHROPIC_BASE_URL` for API endpoints, `temp_env` for env vars
+- Test isolation: `LLM_USER_PATH` for filesystem, `OPENAI_BASE_URL`/`ANTHROPIC_BASE_URL` for API endpoints, `temp_env` for other env vars. Never change `PATH` in the test process: pass a search path instead, or set it on the child process
 - Feature flags: `llm-cli` uses optional `openai` and `anthropic` features (both default on)

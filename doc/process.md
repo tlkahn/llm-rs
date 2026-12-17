@@ -94,13 +94,13 @@ Bump the in-tree version strings to match the tag, then commit and tag:
 
 ```bash
 ./scripts/bump-version.sh v0.10
-# script self-verifies; aborts non-zero if any string didn't take
-git add Cargo.toml crates/llm-wasm/Cargo.toml crates/llm-python/Cargo.toml crates/llm-python/pyproject.toml
+# script refreshes the lockfiles and self-verifies; aborts non-zero if anything didn't take
+git add Cargo.toml Cargo.lock 'crates/*/Cargo.toml' 'crates/*/Cargo.lock' crates/llm-python/pyproject.toml
 git commit -m "Bump version to 0.10.0"
 git tag v0.10
 ```
 
-The bump matters most for `crates/llm-python/pyproject.toml` — uv keys its wheel cache on the version string, so a stale `0.1.0` will silently shadow a fresh `maturin develop` build (see commit `aed7d71`). The 5 in-workspace crates inherit `version` from `[workspace.package]` in the root `Cargo.toml` and need no per-bump edits.
+The bump matters most for `crates/llm-python/pyproject.toml` — uv keys its wheel cache on the version string, so a stale `0.1.0` will silently shadow a fresh `maturin develop` build (see commit `aed7d71`). The 5 in-workspace crates inherit `version` from `[workspace.package]` in the root `Cargo.toml`; the script also updates the version requirements between them and refreshes all three lockfiles.
 
 Pushing the tag to origin (`git push origin vX.Y`) triggers the GitHub Actions release workflow (`.github/workflows/release.yml`), which builds CLI binaries, WASM packages, and Python wheels and publishes them as a GitHub Release.
 

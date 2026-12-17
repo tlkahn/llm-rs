@@ -1,29 +1,40 @@
 name: Release
 
+# Pushing a v* tag builds everything and publishes a release. Pull requests
+# that change this file, and manual runs, build the same artifacts but do not
+# publish them.
 on:
   push:
     tags: ['v*']
+  pull_request:
+    paths: ['.github/workflows/release.yml']
+  workflow_dispatch:
 
+# Only the publish job may write.
 permissions:
-  contents: write
+  contents: read
+
+env:
+  VERSION: ${{ github.ref_type == 'tag' && github.ref_name || 'dry-run' }}
 
 jobs:
   build-cli-macos:
     runs-on: macos-latest
     steps:
-      - uses: actions/checkout@v4
-
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          targets: x86_64-apple-darwin,aarch64-apple-darwin
+          persist-credentials: false
 
-      - uses: Swatinem/rust-cache@v2
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal && rustup default stable
+          rustup target add x86_64-apple-darwin aarch64-apple-darwin
 
       - name: Build x86_64
-        run: cargo build --release -p llm-cmd --target x86_64-apple-darwin
+        run: cargo build --release --locked -p llm-cmd --target x86_64-apple-darwin
 
       - name: Build aarch64
-        run: cargo build --release -p llm-cmd --target aarch64-apple-darwin
+        run: cargo build --release --locked -p llm-cmd --target aarch64-apple-darwin
 
       - name: Create universal binary
         run: |
@@ -35,79 +46,84 @@ jobs:
 
       - name: Package
         run: |
-          tar czf llm-${{ github.ref_name }}-macos-universal.tar.gz llm
-          shasum -a 256 llm-${{ github.ref_name }}-macos-universal.tar.gz > llm-${{ github.ref_name }}-macos-universal.tar.gz.sha256
+          name="llm-$VERSION-macos-universal.tar.gz"
+          tar czf "$name" llm
+          shasum -a 256 "$name" > "$name.sha256"
 
-      - uses: softprops/action-gh-release@v2
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          draft: true
-          generate_release_notes: true
-          files: |
-            llm-*.tar.gz
-            llm-*.tar.gz.sha256
+          name: cli-macos
+          path: llm-*.tar.gz*
+          if-no-files-found: error
 
   build-cli-linux-musl:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          targets: x86_64-unknown-linux-musl
+          persist-credentials: false
+
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal && rustup default stable
+          rustup target add x86_64-unknown-linux-musl
 
       - name: Install musl tools
-        run: sudo apt-get install -y musl-tools
-
-      - uses: Swatinem/rust-cache@v2
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
 
       - name: Build
-        run: cargo build --release -p llm-cmd --target x86_64-unknown-linux-musl
+        run: cargo build --release --locked -p llm-cmd --target x86_64-unknown-linux-musl
 
       - name: Package
         run: |
+          name="llm-$VERSION-linux-x86_64-musl.tar.gz"
           strip target/x86_64-unknown-linux-musl/release/llm
-          tar czf llm-${{ github.ref_name }}-linux-x86_64-musl.tar.gz -C target/x86_64-unknown-linux-musl/release llm
-          shasum -a 256 llm-${{ github.ref_name }}-linux-x86_64-musl.tar.gz > llm-${{ github.ref_name }}-linux-x86_64-musl.tar.gz.sha256
+          tar czf "$name" -C target/x86_64-unknown-linux-musl/release llm
+          shasum -a 256 "$name" > "$name.sha256"
 
-      - uses: softprops/action-gh-release@v2
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          draft: true
-          files: |
-            llm-*.tar.gz
-            llm-*.tar.gz.sha256
+          name: cli-linux-musl
+          path: llm-*.tar.gz*
+          if-no-files-found: error
 
   build-wasm:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          targets: wasm32-unknown-unknown
+          persist-credentials: false
 
-      - uses: jetli/wasm-pack-action@v0.4.0
+      - name: Install Rust and wasm-pack
+        run: |
+          rustup toolchain install stable --profile minimal && rustup default stable
+          rustup target add wasm32-unknown-unknown
+          cargo install wasm-pack --version 0.15.2 --locked
 
-      - uses: Swatinem/rust-cache@v2
+      # wasm-pack updates a stale lockfile before its locked build sees it, so
+      # check the lockfile first.
+      - name: Check lockfile
+        run: cargo fetch --locked --manifest-path crates/llm-wasm/Cargo.toml
 
       - name: Build web target
-        run: wasm-pack build crates/llm-wasm --target web --release --out-dir pkg-web
+        run: wasm-pack build crates/llm-wasm --target web --release --out-dir pkg-web -- --locked
 
       - name: Build bundler target
-        run: wasm-pack build crates/llm-wasm --target bundler --release --out-dir pkg-bundler
+        run: wasm-pack build crates/llm-wasm --target bundler --release --out-dir pkg-bundler -- --locked
 
       - name: Package
         run: |
-          tar czf llm-wasm-${{ github.ref_name }}-web.tar.gz -C crates/llm-wasm pkg-web
-          tar czf llm-wasm-${{ github.ref_name }}-bundler.tar.gz -C crates/llm-wasm pkg-bundler
-          shasum -a 256 llm-wasm-${{ github.ref_name }}-web.tar.gz > llm-wasm-${{ github.ref_name }}-web.tar.gz.sha256
-          shasum -a 256 llm-wasm-${{ github.ref_name }}-bundler.tar.gz > llm-wasm-${{ github.ref_name }}-bundler.tar.gz.sha256
+          for target in web bundler; do
+            name="llm-wasm-$VERSION-$target.tar.gz"
+            tar czf "$name" -C crates/llm-wasm "pkg-$target"
+            shasum -a 256 "$name" > "$name.sha256"
+          done
 
-      - uses: softprops/action-gh-release@v2
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          draft: true
-          files: |
-            llm-wasm-*.tar.gz
-            llm-wasm-*.tar.gz.sha256
+          name: wasm
+          path: llm-wasm-*.tar.gz*
+          if-no-files-found: error
 
   build-python-wheels:
     runs-on: ${{ matrix.os }}
@@ -115,31 +131,42 @@ jobs:
       matrix:
         include:
           - os: ubuntu-latest
-            maturin-args: --release --out dist -m crates/llm-python/Cargo.toml
+            maturin-args: --release --locked --out dist -m crates/llm-python/Cargo.toml
             manylinux: auto
           - os: macos-latest
-            maturin-args: --release --out dist -m crates/llm-python/Cargo.toml --target universal2-apple-darwin
+            maturin-args: --release --locked --out dist -m crates/llm-python/Cargo.toml --target universal2-apple-darwin
             manylinux: ''
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
-      - uses: PyO3/maturin-action@v1
+      - uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
         with:
           command: build
           args: ${{ matrix.maturin-args }}
-          manylinux: ${{ matrix.manylinux || '' }}
+          manylinux: ${{ matrix.manylinux }}
 
-      - uses: softprops/action-gh-release@v2
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          draft: true
-          files: dist/*.whl
+          name: wheel-${{ matrix.os }}
+          path: dist/*.whl
+          if-no-files-found: error
 
   publish:
+    if: github.event_name == 'push'
     runs-on: ubuntu-latest
     needs: [build-cli-macos, build-cli-linux-musl, build-wasm, build-python-wheels]
+    permissions:
+      contents: write
     steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: dist
+          merge-multiple: true
+
       - name: Publish release
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-        run: gh release edit ${{ github.ref_name }} --draft=false
+        run: gh release create "$VERSION" dist/* --verify-tag --generate-notes --title "$VERSION"
