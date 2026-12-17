@@ -1,0 +1,12 @@
+version: 2
+updates:
+  # Workflow actions are pinned to commits, so they only move when
+  # Dependabot proposes it. Security updates for Cargo and Python
+  # dependencies come from the repository setting, not this file.
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      actions:
+        patterns: ['*']
