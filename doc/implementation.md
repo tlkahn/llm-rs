@@ -94,6 +94,10 @@ Surgical cfg-gating — `llm-core` had `tokio` as a dependency but never used it
 
 **Schema ID uses SipHash not blake2.** `std::hash::DefaultHasher` formatted as 16-char hex, avoiding `blake2` + `hex` deps. IDs won't match Python `llm`'s blake2b output — cross-tool compatibility was not required.
 
+**Never change `PATH` in the test process.** Rust runs unit tests in parallel threads, and `temp_env` only coordinates with other `temp_env` callers. While a discovery test had `PATH` pointing at its fixture directory, a script started by another test inherited that `PATH` and could not find `python3` or `sleep`. `scan_path` therefore takes the search path as an argument, and only `discover_tools` / `discover_providers` read `PATH`. The integration tests cover those two by setting `PATH` on the child process.
+
+**Write test scripts with `write_script`.** If the test process holds a script open for writing while another thread starts a process, that process briefly inherits the descriptor and Linux refuses to run the script with "Text file busy". The helper in `subprocess/test_util.rs` writes from a child process instead.
+
 ---
 
 ## Budget tracking
