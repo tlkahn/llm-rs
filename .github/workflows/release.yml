@@ -100,6 +100,11 @@ jobs:
           rustup target add wasm32-unknown-unknown
           cargo install wasm-pack --version 0.15.2 --locked
 
+      # wasm-pack updates a stale lockfile before its locked build sees it, so
+      # check the lockfile first.
+      - name: Check lockfile
+        run: cargo fetch --locked --manifest-path crates/llm-wasm/Cargo.toml
+
       - name: Build web target
         run: wasm-pack build crates/llm-wasm --target web --release --out-dir pkg-web -- --locked
 
