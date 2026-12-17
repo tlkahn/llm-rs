@@ -18,44 +18,6 @@ env:
   VERSION: ${{ github.ref_type == 'tag' && github.ref_name || 'dry-run' }}
 
 jobs:
-  build-cli-macos:
-    runs-on: macos-latest
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with:
-          persist-credentials: false
-
-      - name: Install Rust
-        run: |
-          rustup toolchain install stable --profile minimal && rustup default stable
-          rustup target add x86_64-apple-darwin aarch64-apple-darwin
-
-      - name: Build x86_64
-        run: cargo build --release --locked -p llm-cmd --target x86_64-apple-darwin
-
-      - name: Build aarch64
-        run: cargo build --release --locked -p llm-cmd --target aarch64-apple-darwin
-
-      - name: Create universal binary
-        run: |
-          lipo -create \
-            target/x86_64-apple-darwin/release/llm \
-            target/aarch64-apple-darwin/release/llm \
-            -output llm
-          strip llm
-
-      - name: Package
-        run: |
-          name="llm-$VERSION-macos-universal.tar.gz"
-          tar czf "$name" llm
-          shasum -a 256 "$name" > "$name.sha256"
-
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: cli-macos
-          path: llm-*.tar.gz*
-          if-no-files-found: error
-
   build-cli-linux-musl:
     runs-on: ubuntu-latest
     steps:
@@ -126,16 +88,7 @@ jobs:
           if-no-files-found: error
 
   build-python-wheels:
-    runs-on: ${{ matrix.os }}
-    strategy:
-      matrix:
-        include:
-          - os: ubuntu-latest
-            maturin-args: --release --locked --out dist -m crates/llm-python/Cargo.toml
-            manylinux: auto
-          - os: macos-latest
-            maturin-args: --release --locked --out dist -m crates/llm-python/Cargo.toml --target universal2-apple-darwin
-            manylinux: ''
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -144,19 +97,19 @@ jobs:
       - uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
         with:
           command: build
-          args: ${{ matrix.maturin-args }}
-          manylinux: ${{ matrix.manylinux }}
+          args: --release --locked --out dist -m crates/llm-python/Cargo.toml
+          manylinux: auto
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: wheel-${{ matrix.os }}
+          name: wheel-linux
           path: dist/*.whl
           if-no-files-found: error
 
   publish:
     if: github.event_name == 'push'
     runs-on: ubuntu-latest
-    needs: [build-cli-macos, build-cli-linux-musl, build-wasm, build-python-wheels]
+    needs: [build-cli-linux-musl, build-wasm, build-python-wheels]
     permissions:
       contents: write
     steps:
