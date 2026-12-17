@@ -28,3 +28,25 @@ jobs:
 
       - name: Test
         run: cargo test --workspace --locked --no-fail-fast
+
+  # The workspace excludes these crates. Run on every pull request: a change to
+  # the root manifest or a shared crate can also make their lockfiles stale.
+  bindings:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal && rustup default stable
+          rustup target add wasm32-unknown-unknown
+
+      - name: WASM
+        run: cargo check --locked --manifest-path crates/llm-wasm/Cargo.toml --target wasm32-unknown-unknown
+
+      - name: Python
+        if: ${{ !cancelled() }}
+        run: cargo check --locked --manifest-path crates/llm-python/Cargo.toml
