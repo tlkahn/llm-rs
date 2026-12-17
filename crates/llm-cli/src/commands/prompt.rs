@@ -265,7 +265,7 @@ pub async fn run(args: &PromptArgs) -> llm_core::Result<()> {
         max_concurrent: args.max_parallel_tools,
     };
 
-    let (chunks, chain_tool_results, chain_total_usage) = if !args.tool.is_empty() {
+    let (chunks, chain_tool_results, chain_total_usage, answer) = if !args.tool.is_empty() {
         // Tool chain mode — verbose > 0 implies tools-debug
         let debug = args.tools_debug || args.verbose > 0;
         let mut executor = CliToolExecutor::new(debug, args.tools_approve);
@@ -307,7 +307,8 @@ pub async fn run(args: &PromptArgs) -> llm_core::Result<()> {
             parallel_config.clone(),
         )
         .await?;
-        (result.chunks, result.tool_results, result.total_usage)
+        let answer = result.ensure_answer();
+        (result.chunks, result.tool_results, result.total_usage, answer)
     } else {
         // Normal mode (no tools)
         let response_stream =
@@ -330,7 +331,7 @@ pub async fn run(args: &PromptArgs) -> llm_core::Result<()> {
             chunks.push(chunk);
         }
         let usage_data = collect_usage(&chunks);
-        (chunks, Vec::new(), usage_data)
+        (chunks, Vec::new(), usage_data, Ok(()))
     };
 
     let duration_ms = start.elapsed().as_millis() as u64;
@@ -372,6 +373,9 @@ pub async fn run(args: &PromptArgs) -> llm_core::Result<()> {
     } else {
         conversation_id
     };
+
+    // Checked after logging, because the tools did run.
+    answer?;
 
     // JSON output envelope
     if json_output {

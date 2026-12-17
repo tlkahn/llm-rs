@@ -2,6 +2,7 @@ use async_trait::async_trait;
 use futures::StreamExt;
 use serde::{Deserialize, Serialize};
 
+use crate::error::LlmError;
 use crate::provider::Provider;
 use crate::stream::{
     Chunk, StopReason, collect_stop_reason, collect_text, collect_tool_calls, collect_usage,
@@ -127,6 +128,25 @@ pub struct ChainResult {
     pub messages: Vec<Message>,
     /// Why the final iteration stopped, if the provider reported it.
     pub stop_reason: Option<StopReason>,
+    /// Whether the prompt had a schema but the chain stopped before a reply
+    /// without tool calls. See [`ChainResult::ensure_answer`].
+    pub missing_answer: bool,
+}
+
+impl ChainResult {
+    /// Fail if the prompt had a schema and the chain stopped before the model
+    /// gave its answer. Callers with tools and a schema should check this
+    /// before using the text.
+    pub fn ensure_answer(&self) -> crate::Result<()> {
+        if self.missing_answer {
+            return Err(LlmError::Config(
+                "no answer matching the schema: the chain limit or budget was reached \
+                 while the model was still calling tools"
+                    .into(),
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// Run a chain loop: execute -> collect tool calls -> execute tools -> repeat.
@@ -139,7 +159,7 @@ pub struct ChainResult {
 ///
 /// `on_chunk` is called for every chunk from every iteration. The exception is
 /// a prompt with both a schema and tools: its text must be a single JSON
-/// document, so only the final iteration's text is kept in the output, and
+/// document, so text that comes with tool calls is left out of the output, and
 /// each iteration's chunks are passed on once it completes. The message history
 /// keeps all text.
 ///
@@ -166,6 +186,7 @@ pub async fn chain(
     let mut cumulative_usage: Option<Usage> = None;
     let mut budget_exhausted = false;
     let mut stop_reason = None;
+    let mut missing_answer = initial_prompt.schema.is_some();
     // With a schema the output must be one JSON document, so remarks the model
     // makes before a tool call are kept out of it.
     let final_text_only = initial_prompt.schema.is_some() && !initial_prompt.tools.is_empty();
@@ -236,16 +257,9 @@ pub async fn chain(
             (cum, None) => cum.clone(),
         };
 
-        // The budget and the usage that reached it.
-        let over_budget = budget
-            .zip(cumulative_usage.as_ref())
-            .filter(|(budget, used)| used.total() >= *budget);
-
-        // Whether more text can follow is only known once the reply is complete.
+        // Whether the text is a remark is only known once the reply is complete.
         if final_text_only {
-            let is_final =
-                tool_calls.is_empty() || iteration == chain_limit || over_budget.is_some();
-            if !is_final {
+            if !tool_calls.is_empty() {
                 iteration_chunks.retain(|c| !matches!(c, Chunk::Text(_)));
             }
             iteration_chunks.iter().for_each(&mut *on_chunk);
@@ -266,16 +280,19 @@ pub async fn chain(
         messages.push(Message::assistant_with_tool_calls(&text, tool_calls.clone()));
 
         if tool_calls.is_empty() {
+            missing_answer = false;
             break;
         }
 
         // Check budget after completing the iteration
-        if let Some((budget, used)) = over_budget {
+        if let (Some(b), Some(cum)) = (budget, &cumulative_usage)
+            && cum.total() >= b
+        {
             budget_exhausted = true;
             if let Some(cb) = &mut on_event {
                 cb(&ChainEvent::BudgetExhausted {
-                    cumulative_usage: used.clone(),
-                    budget,
+                    cumulative_usage: cum.clone(),
+                    budget: b,
                 });
             }
             break;
@@ -297,13 +314,13 @@ pub async fn chain(
         budget_exhausted,
         messages,
         stop_reason,
+        missing_answer,
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::error::LlmError;
     use crate::stream::ResponseStream;
     use crate::types::{ModelInfo, Tool};
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1552,20 +1569,65 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn chain_with_schema_keeps_text_at_chain_limit() {
-        let responses = vec![text_then_tool_call("first "), text_then_tool_call("last")];
-        let (result, streamed) = run_with_tool(schema_prompt(), responses, 2, None).await;
-        assert_eq!(collect_text(&result.chunks), "last");
-        assert_eq!(streamed, "last");
+    async fn chain_with_schema_omits_tool_turn_text_at_chain_limit() {
+        let responses = vec![text_then_tool_call("Let me check.")];
+        let (result, streamed) = run_with_tool(schema_prompt(), responses, 1, None).await;
+        assert_eq!(collect_text(&result.chunks), "");
+        assert_eq!(streamed, "");
+        assert_eq!(result.messages[1].content, "Let me check.");
     }
 
     #[tokio::test]
-    async fn chain_with_schema_keeps_text_when_budget_runs_out() {
-        let responses = vec![text_then_tool_call("first "), text_then_tool_call("last")];
-        let (result, streamed) = run_with_tool(schema_prompt(), responses, 5, Some(20)).await;
+    async fn chain_with_schema_omits_tool_turn_text_when_budget_runs_out() {
+        let responses = vec![text_then_tool_call("Let me check.")];
+        let (result, streamed) = run_with_tool(schema_prompt(), responses, 5, Some(10)).await;
         assert!(result.budget_exhausted);
-        assert_eq!(collect_text(&result.chunks), "last");
-        assert_eq!(streamed, "last");
+        assert_eq!(collect_text(&result.chunks), "");
+        assert_eq!(streamed, "");
+        assert_eq!(result.messages[1].content, "Let me check.");
+    }
+
+    #[tokio::test]
+    async fn ensure_answer_fails_at_chain_limit() {
+        let responses = vec![text_then_tool_call("Let me check.")];
+        let (result, _) = run_with_tool(schema_prompt(), responses, 1, None).await;
+        assert_eq!(
+            result.ensure_answer().err().map(|e| e.to_string()).as_deref(),
+            Some(
+                "config error: no answer matching the schema: the chain limit or budget \
+                 was reached while the model was still calling tools"
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn ensure_answer_fails_when_budget_runs_out() {
+        let responses = vec![text_then_tool_call("Let me check.")];
+        let (result, _) = run_with_tool(schema_prompt(), responses, 5, Some(10)).await;
+        assert!(result.budget_exhausted);
+        assert!(matches!(result.ensure_answer(), Err(LlmError::Config(_))));
+    }
+
+    #[tokio::test]
+    async fn ensure_answer_passes_with_an_answer() {
+        let responses = vec![text_then_tool_call("Let me check."), text_response("{}")];
+        let (result, _) = run_with_tool(schema_prompt(), responses, 2, None).await;
+        assert!(result.ensure_answer().is_ok());
+    }
+
+    #[tokio::test]
+    async fn ensure_answer_passes_at_chain_limit_without_schema() {
+        let responses = vec![text_then_tool_call("Let me check.")];
+        let (result, _) = run_with_tool(Prompt::new("Go"), responses, 1, None).await;
+        assert!(result.ensure_answer().is_ok());
+    }
+
+    #[tokio::test]
+    async fn ensure_answer_passes_after_refusal() {
+        let refusal = with_stop(text_then_tool_call("I can't."), StopReason::Refusal);
+        let (result, _) = run_with_tool(schema_prompt(), vec![refusal], 1, None).await;
+        assert!(result.ensure_answer().is_ok());
+        assert_eq!(collect_text(&result.chunks), "I can't.");
     }
 
     #[tokio::test]

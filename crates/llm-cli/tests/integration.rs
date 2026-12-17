@@ -726,21 +726,25 @@ async fn prompt_anthropic_streaming() {
         .stdout(predicate::str::contains("Hello world"));
 }
 
+/// A remark, then a call to `llm_version`, in one reply.
+fn anthropic_remark_and_tool_call() -> serde_json::Value {
+    let mut body = anthropic_non_streaming_body("Let me check.");
+    body["stop_reason"] = "tool_use".into();
+    body["content"].as_array_mut().unwrap().push(serde_json::json!({
+        "type": "tool_use", "id": "toolu_1", "name": "llm_version", "input": {}
+    }));
+    body
+}
+
 #[tokio::test]
 async fn prompt_schema_with_tool_prints_only_json() {
     let server = MockServer::start().await;
     let dir = TempDir::new().unwrap();
 
-    let mut tool_call = anthropic_non_streaming_body("Let me check the version.");
-    tool_call["stop_reason"] = "tool_use".into();
-    tool_call["content"].as_array_mut().unwrap().push(serde_json::json!({
-        "type": "tool_use", "id": "toolu_1", "name": "llm_version", "input": {}
-    }));
-
     // The first request gets the tool call, the second one the JSON.
     Mock::given(method("POST"))
         .and(match_path("/v1/messages"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(tool_call))
+        .respond_with(ResponseTemplate::new(200).set_body_json(anthropic_remark_and_tool_call()))
         .up_to_n_times(1)
         .mount(&server)
         .await;
@@ -769,6 +773,57 @@ async fn prompt_schema_with_tool_prints_only_json() {
 
     let json: serde_json::Value = serde_json::from_slice(&output).unwrap();
     assert_eq!(json, serde_json::json!({"version": "1.2.3"}));
+}
+
+/// Run a schema prompt whose only allowed iteration ends in a tool call.
+async fn schema_prompt_at_chain_limit(dir: &TempDir, extra_args: &[&str]) -> assert_cmd::assert::Assert {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(match_path("/v1/messages"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(anthropic_remark_and_tool_call()),
+        )
+        .mount(&server)
+        .await;
+
+    llm_with_dir(dir)
+        .args([
+            "prompt", "--no-stream", "-m", "claude-haiku-5-5", "-T", "llm_version",
+            "--schema", "version str", "--chain-limit", "1", "What version?",
+        ])
+        .args(extra_args)
+        .env("ANTHROPIC_BASE_URL", server.uri())
+        .env("ANTHROPIC_API_KEY", "sk-ant-test")
+        .assert()
+}
+
+#[tokio::test]
+async fn prompt_schema_fails_at_chain_limit() {
+    let dir = TempDir::new().unwrap();
+    schema_prompt_at_chain_limit(&dir, &[])
+        .await
+        .code(2)
+        .stdout("")
+        .stderr(predicate::str::contains("no answer matching the schema"));
+}
+
+#[tokio::test]
+async fn prompt_schema_failure_is_logged() {
+    let dir = TempDir::new().unwrap();
+    schema_prompt_at_chain_limit(&dir, &[]).await.code(2);
+
+    let logs: Vec<_> = fs::read_dir(dir.path().join("logs")).unwrap().collect();
+    assert_eq!(logs.len(), 1);
+    let log = fs::read_to_string(logs[0].as_ref().unwrap().path()).unwrap();
+    let record: serde_json::Value = serde_json::from_str(log.lines().nth(1).unwrap()).unwrap();
+    assert_eq!(record["tool_calls"][0]["name"], "llm_version");
+    assert_eq!(record["tool_results"].as_array().map(Vec::len), Some(1));
+}
+
+#[tokio::test]
+async fn prompt_schema_failure_prints_no_json_envelope() {
+    let dir = TempDir::new().unwrap();
+    schema_prompt_at_chain_limit(&dir, &["--json"]).await.code(2).stdout("");
 }
 
 // ==========================================================================

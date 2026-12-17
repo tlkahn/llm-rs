@@ -383,7 +383,9 @@ impl LlmClient {
                 .await
             });
             let _ = tx.send(None);
-            result.map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))?;
+            result
+                .and_then(|r| r.ensure_answer())
+                .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))?;
         } else {
             // No-tool path: stream directly via spawned task.
             let stream_res = self.runtime.block_on(async {
@@ -565,6 +567,7 @@ impl LlmClient {
         let chain_result =
             result.map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))?;
         let duration_ms = start.elapsed().as_millis() as u64;
+        let answer = chain_result.ensure_answer();
         let text = llm_core::collect_text(&chain_result.chunks);
         let tool_calls = llm_core::collect_tool_calls(&chain_result.chunks);
         self.auto_log(
@@ -578,6 +581,8 @@ impl LlmClient {
             schema,
             duration_ms,
         )?;
+        // Checked after logging, because the tools did run.
+        answer.map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))?;
         Ok(text)
     }
 

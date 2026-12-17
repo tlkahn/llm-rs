@@ -632,6 +632,7 @@ impl LlmClient {
         .await
         .map_err(|e| JsError::new(&e.to_string()))?;
         let duration_ms = (js_sys::Date::now() - start).max(0.0) as u64;
+        let answer = result.ensure_answer();
         let text = llm_core::collect_text(&result.chunks);
         let tool_calls = llm_core::collect_tool_calls(&result.chunks);
         self.auto_log(
@@ -646,6 +647,8 @@ impl LlmClient {
             duration_ms,
         )
         .await?;
+        // Checked after logging, because the tools did run.
+        answer.map_err(|e| JsError::new(&e.to_string()))?;
         Ok(text)
     }
 
