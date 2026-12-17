@@ -58,6 +58,22 @@ impl SubprocessProvider {
     }
 }
 
+/// Return an error with the process's stderr if it exited with a failure.
+fn check_exit(output: &std::process::Output) -> llm_core::Result<()> {
+    if output.status.success() {
+        return Ok(());
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let message = match stderr.trim() {
+        "" => "no error message",
+        text => text,
+    };
+    Err(LlmError::Provider(format!(
+        "subprocess provider exited with {}: {message}",
+        output.status
+    )))
+}
+
 #[async_trait]
 impl Provider for SubprocessProvider {
     fn id(&self) -> &str {
@@ -144,13 +160,10 @@ impl Provider for SubprocessProvider {
                     yield Chunk::from(pc);
                 }
 
-                // Check exit status
-                let status = child.wait().await
+                // A failed process may have stopped partway through the reply.
+                let output = child.wait_with_output().await
                     .map_err(|e| LlmError::Provider(format!("subprocess wait error: {e}")))?;
-                if !status.success() {
-                    // We already yielded chunks; just warn via a provider error if non-zero
-                    // but only if we haven't yielded anything meaningful
-                }
+                check_exit(&output)?;
             };
 
             Ok(Box::pin(stream))
@@ -160,18 +173,7 @@ impl Provider for SubprocessProvider {
                 LlmError::Provider(format!("subprocess execution error: {e}"))
             })?;
 
-            if !output.status.success() {
-                let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-                return Err(LlmError::Provider(format!(
-                    "subprocess provider exited with {}: {}",
-                    output.status,
-                    if stderr.is_empty() {
-                        "no error message"
-                    } else {
-                        &stderr
-                    }
-                )));
-            }
+            check_exit(&output)?;
 
             let resp: ProviderResponse =
                 serde_json::from_slice(&output.stdout).map_err(|e| {
@@ -364,6 +366,43 @@ fi
             Ok(_) => panic!("expected error"),
         };
         assert!(err.contains("provider error"), "got: {err}");
+    }
+
+    #[tokio::test]
+    async fn streaming_error_on_nonzero_exit() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let script = write_script(
+            dir.path(),
+            "llm-provider-crash",
+            r#"#!/bin/sh
+read _
+echo '{"type":"tool_call_start","name":"search","id":"tc_1"}'
+echo 'quota used up' >&2
+exit 1
+"#,
+        );
+        let provider = SubprocessProvider::new(
+            script,
+            "crash".into(),
+            vec![ModelInfo::new("crash-model")],
+            KeyRequirement {
+                needed: false,
+                env_var: None,
+            },
+        );
+
+        let items: Vec<_> = provider
+            .execute("crash-model", &Prompt::new("test"), None, true)
+            .await
+            .unwrap()
+            .collect()
+            .await;
+
+        assert_eq!(items.len(), 2, "{items:?}");
+        assert!(matches!(&items[0], Ok(Chunk::ToolCallStart { .. })), "{items:?}");
+        let err = items[1].as_ref().unwrap_err().to_string();
+        assert!(err.contains("exited with"), "got: {err}");
+        assert!(err.contains("quota used up"), "got: {err}");
     }
 
     #[tokio::test]

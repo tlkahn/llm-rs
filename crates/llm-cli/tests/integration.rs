@@ -1671,6 +1671,82 @@ async fn prompt_with_external_tool_in_chain() {
         .stdout(predicate::str::contains("HELLO"));
 }
 
+// --- Streams that end early ---
+
+/// An Anthropic SSE body made of `events`, after a `message_start`.
+fn anthropic_sse(events: &[serde_json::Value]) -> String {
+    let start = serde_json::json!({"type": "message_start", "message": {
+        "id": "msg_1", "role": "assistant", "model": "claude-haiku-5-5",
+        "usage": {"input_tokens": 10, "output_tokens": 0}
+    }});
+    std::iter::once(&start)
+        .chain(events)
+        .map(|e| format!("event: {}\ndata: {e}\n\n", e["type"].as_str().unwrap()))
+        .collect()
+}
+
+/// The start of a call to the `record` tool, which takes no arguments.
+fn record_call_start() -> serde_json::Value {
+    serde_json::json!({"type": "content_block_start", "index": 0, "content_block": {
+        "type": "tool_use", "id": "toolu_1", "name": "record", "input": {}
+    }})
+}
+
+/// Stream `first_reply`, then a final text reply to any later request, while
+/// the `record` tool is available. Returns the run and the arguments of each
+/// tool call, one line per call.
+async fn stream_with_record_tool(first_reply: String) -> (assert_cmd::assert::Assert, String) {
+    let server = MockServer::start().await;
+    let dir = TempDir::new().unwrap();
+    let record_file = dir.path().join("calls");
+
+    Mock::given(method("POST"))
+        .and(match_path("/v1/messages"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(first_reply))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(match_path("/v1/messages"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(anthropic_streaming_body("Done.")))
+        .mount(&server)
+        .await;
+
+    let assert = llm_with_dir(&dir)
+        .args(["prompt", "-n", "-m", "claude-haiku-5-5", "-T", "record", "Go"])
+        .env("PATH", path_with_fixtures())
+        .env("RECORD_FILE", &record_file)
+        .env("ANTHROPIC_BASE_URL", server.uri())
+        .env("ANTHROPIC_API_KEY", "sk-ant-test")
+        .assert();
+    (assert, fs::read_to_string(&record_file).unwrap_or_default())
+}
+
+#[tokio::test]
+async fn truncated_stream_does_not_run_the_tool() {
+    let (run, calls) = stream_with_record_tool(anthropic_sse(&[record_call_start()])).await;
+    assert_eq!(calls, "", "the tool ran");
+    run.code(3)
+        .stderr(predicate::str::contains("the stream ended before the reply was complete"));
+}
+
+#[tokio::test]
+async fn completed_tool_call_without_arguments_runs_once() {
+    let reply = anthropic_sse(&[
+        record_call_start(),
+        serde_json::json!({"type": "content_block_stop", "index": 0}),
+        serde_json::json!({
+            "type": "message_delta",
+            "delta": {"stop_reason": "tool_use"},
+            "usage": {"output_tokens": 5}
+        }),
+        serde_json::json!({"type": "message_stop"}),
+    ]);
+    let (run, calls) = stream_with_record_tool(reply).await;
+    run.success().stdout(predicate::str::contains("Done."));
+    assert_eq!(calls, "{}\n");
+}
+
 #[test]
 fn help_shows_plugins_subcommand() {
     llm()

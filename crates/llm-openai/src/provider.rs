@@ -303,9 +303,17 @@ impl Provider for OpenAiProvider {
                         }
                         Err(e) => {
                             let _ = tx.send(Err(LlmError::Provider(e.to_string()))).await;
-                            break;
+                            return;
                         }
                     }
+                }
+                // The finish reason follows all content, so either one will do.
+                if stop_reason.is_none() && !parser.is_done() {
+                    let error = LlmError::Provider(
+                        "the stream ended before the reply was complete".into(),
+                    );
+                    let _ = tx.send(Err(error)).await;
+                    return;
                 }
                 // A refusal still finishes with "stop", so it takes precedence.
                 if refused {
@@ -1316,26 +1324,109 @@ data: [DONE]\n\n";
         assert_eq!(collect_stop_reason(&chunks), Some(StopReason::MaxTokens));
     }
 
-    /// A server that streams one event per `(delta, finish_reason)` pair.
-    async fn delta_server(deltas: &[(serde_json::Value, Option<&str>)]) -> MockServer {
-        let mut sse = String::new();
-        for (delta, finish_reason) in deltas {
-            let data = serde_json::json!({
-                "id": "1",
-                "model": "gpt-6-luna",
-                "choices": [{"index": 0, "delta": delta, "finish_reason": finish_reason}]
-            });
-            sse.push_str(&format!("data: {data}\n\n"));
-        }
-        sse.push_str("data: [DONE]\n\n");
+    /// An SSE body with one event per `(delta, finish_reason)` pair.
+    fn sse_body(deltas: &[(serde_json::Value, Option<&str>)]) -> String {
+        deltas
+            .iter()
+            .map(|(delta, finish_reason)| {
+                let data = serde_json::json!({
+                    "id": "1",
+                    "model": "gpt-6-luna",
+                    "choices": [{"index": 0, "delta": delta, "finish_reason": finish_reason}]
+                });
+                format!("data: {data}\n\n")
+            })
+            .collect()
+    }
 
+    async fn body_server(body: String) -> MockServer {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
             .and(path("/v1/chat/completions"))
-            .respond_with(ResponseTemplate::new(200).set_body_string(sse))
+            .respond_with(ResponseTemplate::new(200).set_body_string(body))
             .mount(&server)
             .await;
         server
+    }
+
+    /// A server that streams `deltas`, then `[DONE]`.
+    async fn delta_server(deltas: &[(serde_json::Value, Option<&str>)]) -> MockServer {
+        body_server(sse_body(deltas) + "data: [DONE]\n\n").await
+    }
+
+    /// Stream one reply and return every item, errors included.
+    async fn stream_items(url: &str) -> Vec<llm_core::Result<Chunk>> {
+        make_provider(url)
+            .execute("gpt-6-luna", &Prompt::new("Hi"), Some("sk-test"), true)
+            .await
+            .unwrap()
+            .collect()
+            .await
+    }
+
+    #[tokio::test]
+    async fn stream_ending_early_is_an_error() {
+        let call = serde_json::json!({"tool_calls": [{
+            "index": 0, "id": "call_1", "type": "function",
+            "function": {"name": "get_weather", "arguments": ""}
+        }]});
+        let server = body_server(sse_body(&[(call, None)])).await;
+        let items = stream_items(&server.uri()).await;
+        assert_eq!(items.len(), 2, "{items:?}");
+        assert!(matches!(&items[0], Ok(Chunk::ToolCallStart { .. })), "{items:?}");
+        assert_eq!(
+            items[1].as_ref().unwrap_err().to_string(),
+            "provider error: the stream ended before the reply was complete"
+        );
+    }
+
+    #[tokio::test]
+    async fn finish_reason_without_done_is_complete() {
+        let deltas = [
+            (serde_json::json!({"content": "ok"}), None),
+            (serde_json::json!({}), Some("stop")),
+        ];
+        let server = body_server(sse_body(&deltas)).await;
+        let chunks = run(&server, "gpt-6-luna", &Prompt::new("Hi"), true).await;
+        assert_eq!(
+            chunks,
+            vec![
+                Chunk::Text("ok".into()),
+                Chunk::Stop(StopReason::EndTurn),
+                Chunk::Done,
+            ]
+        );
+    }
+
+    /// A server that promises more than `body`, then closes the connection.
+    /// Returns its URL.
+    fn dropping_server(body: String) -> String {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            // Read the whole request, or closing would reset the connection.
+            let mut request = Vec::new();
+            let mut buf = [0; 4096];
+            while !request.ends_with(b"}") {
+                let n = socket.read(&mut buf).unwrap();
+                assert!(n > 0, "the request ended early");
+                request.extend_from_slice(&buf[..n]);
+            }
+            let length = body.len() + 100;
+            write!(socket, "HTTP/1.1 200 OK\r\ncontent-length: {length}\r\n\r\n{body}").unwrap();
+        });
+        url
+    }
+
+    #[tokio::test]
+    async fn dropped_connection_gives_one_error() {
+        let url = dropping_server(sse_body(&[(serde_json::json!({"content": "Hel"}), None)]));
+        let items = stream_items(&url).await;
+        assert_eq!(items.len(), 2, "{items:?}");
+        assert!(matches!(&items[0], Ok(Chunk::Text(t)) if t == "Hel"), "{items:?}");
+        assert!(matches!(&items[1], Err(LlmError::Provider(_))), "{items:?}");
     }
 
     #[tokio::test]

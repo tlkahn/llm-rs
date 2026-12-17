@@ -226,6 +226,7 @@ impl Provider for AnthropicProvider {
             let parse_future = async move {
                 let mut parser = SseParser::new();
                 let mut input_tokens: Option<u64> = None;
+                let mut stopped = false;
                 let mut byte_stream = std::pin::pin!(byte_stream);
 
                 while let Some(result) = byte_stream.next().await {
@@ -284,6 +285,7 @@ impl Provider for AnthropicProvider {
                                                 .await;
                                         }
                                         if let Some(reason) = &delta.stop_reason {
+                                            stopped = true;
                                             let reason = map_stop_reason(reason);
                                             let _ = tx.send(Ok(Chunk::Stop(reason))).await;
                                         }
@@ -297,11 +299,19 @@ impl Provider for AnthropicProvider {
                         }
                         Err(e) => {
                             let _ = tx.send(Err(LlmError::Provider(e.to_string()))).await;
-                            break;
+                            return;
                         }
                     }
                 }
-                let _ = tx.send(Ok(Chunk::Done)).await;
+                // The stop reason follows all content, so either one will do.
+                let end = if stopped || parser.is_done() {
+                    Ok(Chunk::Done)
+                } else {
+                    Err(LlmError::Provider(
+                        "the stream ended before the reply was complete".into(),
+                    ))
+                };
+                let _ = tx.send(end).await;
             };
 
             #[cfg(not(target_arch = "wasm32"))]
@@ -771,28 +781,34 @@ data: {{\"type\":\"message_stop\"}}\n\n"
         message_server(serde_json::json!([{"type": "text", "text": "ok"}]), "end_turn").await
     }
 
-    /// A server that streams `events` between `message_start` and `message_stop`.
-    async fn sse_server(events: &[serde_json::Value]) -> MockServer {
+    /// An SSE body with `message_start` followed by `events`.
+    fn sse_body(events: &[serde_json::Value]) -> String {
         let start = serde_json::json!({"type": "message_start", "message": {
             "id": "msg_1",
             "role": "assistant",
             "model": "claude-haiku-5-5",
             "usage": {"input_tokens": 5, "output_tokens": 0}
         }});
-        let stop = serde_json::json!({"type": "message_stop"});
-        let mut sse = String::new();
-        for event in std::iter::once(&start).chain(events).chain([&stop]) {
-            let name = event["type"].as_str().unwrap();
-            sse.push_str(&format!("event: {name}\ndata: {event}\n\n"));
-        }
+        std::iter::once(&start)
+            .chain(events)
+            .map(|e| format!("event: {}\ndata: {e}\n\n", e["type"].as_str().unwrap()))
+            .collect()
+    }
 
+    async fn body_server(body: String) -> MockServer {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
             .and(path("/v1/messages"))
-            .respond_with(ResponseTemplate::new(200).set_body_string(sse))
+            .respond_with(ResponseTemplate::new(200).set_body_string(body))
             .mount(&server)
             .await;
         server
+    }
+
+    /// A server that streams `events` between `message_start` and `message_stop`.
+    async fn sse_server(events: &[serde_json::Value]) -> MockServer {
+        let stop = serde_json::json!({"type": "message_stop"});
+        body_server(sse_body(&[events, &[stop]].concat())).await
     }
 
     fn block_start(block: serde_json::Value) -> serde_json::Value {
@@ -922,6 +938,54 @@ data: {{\"type\":\"message_stop\"}}\n\n"
             .await;
         assert_eq!(server.received_requests().await.unwrap().len(), 0);
         assert!(matches!(result.err(), Some(LlmError::Model(_))));
+    }
+
+    // --- Streams that end early ---
+
+    #[tokio::test]
+    async fn stop_reason_without_message_stop_is_complete() {
+        let server =
+            body_server(sse_body(&[text_delta("ok"), message_delta("end_turn")])).await;
+        let chunks = run(&server, "claude-haiku-5-5", &Prompt::new("Hi"), true).await;
+        assert_eq!(llm_core::collect_text(&chunks), "ok");
+        assert_eq!(chunks.last(), Some(&Chunk::Done));
+    }
+
+    /// A server that promises more than `body`, then closes the connection.
+    /// Returns its URL.
+    fn dropping_server(body: String) -> String {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            // Read the whole request, or closing would reset the connection.
+            let mut request = Vec::new();
+            let mut buf = [0; 4096];
+            while !request.ends_with(b"}") {
+                let n = socket.read(&mut buf).unwrap();
+                assert!(n > 0, "the request ended early");
+                request.extend_from_slice(&buf[..n]);
+            }
+            let length = body.len() + 100;
+            write!(socket, "HTTP/1.1 200 OK\r\ncontent-length: {length}\r\n\r\n{body}").unwrap();
+        });
+        url
+    }
+
+    #[tokio::test]
+    async fn dropped_connection_gives_one_error() {
+        let url = dropping_server(sse_body(&[text_delta("Hel")]));
+        let items: Vec<_> = make_provider(&url)
+            .execute("claude-haiku-5-5", &Prompt::new("Hi"), Some("sk-test"), true)
+            .await
+            .unwrap()
+            .collect()
+            .await;
+
+        assert_eq!(items.len(), 2, "{items:?}");
+        assert!(matches!(&items[0], Ok(Chunk::Text(t)) if t == "Hel"), "{items:?}");
+        assert!(matches!(&items[1], Err(LlmError::Provider(_))), "{items:?}");
     }
 
     // --- Stop reasons ---
