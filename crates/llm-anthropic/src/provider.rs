@@ -8,7 +8,8 @@ use reqwest::Client;
 use crate::messages::build_messages;
 use crate::sse::SseParser;
 use crate::types::{
-    AnthropicTool, ErrorResponse, MessagesRequest, MessagesResponse, StreamEvent,
+    AnthropicTool, ErrorResponse, MessagesRequest, MessagesResponse, OutputConfig, OutputFormat,
+    StreamEvent,
 };
 
 /// Generous because thinking counts toward the limit on the newer models.
@@ -148,7 +149,7 @@ impl Provider for AnthropicProvider {
             .unwrap_or(DEFAULT_MAX_TOKENS);
 
         // Convert llm_core::Tool -> AnthropicTool
-        let mut tools: Option<Vec<AnthropicTool>> = if prompt.tools.is_empty() {
+        let tools: Option<Vec<AnthropicTool>> = if prompt.tools.is_empty() {
             None
         } else {
             Some(
@@ -164,20 +165,13 @@ impl Provider for AnthropicProvider {
             )
         };
 
-        // Structured output: inject synthetic _schema_output tool
-        let has_schema = prompt.schema.is_some();
-        let mut tool_choice = None;
-        if let Some(schema) = &prompt.schema {
-            let schema_tool = AnthropicTool {
-                name: "_schema_output".into(),
-                description: "Output structured data".into(),
-                input_schema: schema.clone(),
-            };
-            tools.get_or_insert_with(Vec::new).push(schema_tool);
-            tool_choice = Some(
-                serde_json::json!({"type": "tool", "name": "_schema_output"}),
-            );
-        }
+        let schema = prompt.schema.as_ref().map(llm_core::close_schema).transpose()?;
+        let output_config = schema.map(|schema| OutputConfig {
+            format: OutputFormat {
+                format_type: "json_schema".into(),
+                schema,
+            },
+        });
 
         let request = MessagesRequest {
             model: model.to_string(),
@@ -187,7 +181,7 @@ impl Provider for AnthropicProvider {
             stream: Some(stream),
             temperature: prompt.options.get("temperature").and_then(|v| v.as_f64()),
             tools,
-            tool_choice,
+            output_config,
         };
 
         let response = self
@@ -225,8 +219,6 @@ impl Provider for AnthropicProvider {
                 let mut parser = SseParser::new();
                 let mut input_tokens: Option<u64> = None;
                 let mut byte_stream = std::pin::pin!(byte_stream);
-                // Track whether current block is the synthetic _schema_output tool
-                let mut is_schema_block = false;
 
                 while let Some(result) = byte_stream.next().await {
                     match result {
@@ -243,24 +235,14 @@ impl Provider for AnthropicProvider {
                                         content_block, ..
                                     } => {
                                         if content_block.block_type == "tool_use" {
-                                            let name = content_block
-                                                .name
-                                                .as_deref()
-                                                .unwrap_or_default();
-                                            if has_schema && name == "_schema_output" {
-                                                is_schema_block = true;
-                                                // Don't emit ToolCallStart for schema tool
-                                            } else {
-                                                is_schema_block = false;
-                                                let _ = tx
-                                                    .send(Ok(Chunk::ToolCallStart {
-                                                        name: name.to_string(),
-                                                        id: content_block.id.clone(),
-                                                    }))
-                                                    .await;
-                                            }
-                                        } else {
-                                            is_schema_block = false;
+                                            let name =
+                                                content_block.name.clone().unwrap_or_default();
+                                            let _ = tx
+                                                .send(Ok(Chunk::ToolCallStart {
+                                                    name,
+                                                    id: content_block.id.clone(),
+                                                }))
+                                                .await;
                                         }
                                     }
                                     StreamEvent::ContentBlockDelta { delta, .. } => {
@@ -276,17 +258,11 @@ impl Provider for AnthropicProvider {
                                             && let Some(json) = &delta.partial_json
                                             && !json.is_empty()
                                         {
-                                            if is_schema_block {
-                                                let _ = tx
-                                                    .send(Ok(Chunk::Text(json.clone())))
-                                                    .await;
-                                            } else {
-                                                let _ = tx
-                                                    .send(Ok(Chunk::ToolCallDelta {
-                                                        content: json.clone(),
-                                                    }))
-                                                    .await;
-                                            }
+                                            let _ = tx
+                                                .send(Ok(Chunk::ToolCallDelta {
+                                                    content: json.clone(),
+                                                }))
+                                                .await;
                                         }
                                     }
                                     StreamEvent::MessageDelta {
@@ -345,22 +321,14 @@ impl Provider for AnthropicProvider {
                         }
                     }
                     "tool_use" => {
-                        let name = block.name.as_deref().unwrap_or_default();
-                        if has_schema && name == "_schema_output" {
-                            // Schema output: emit as Text
-                            if let Some(input) = &block.input {
-                                chunks.push(Ok(Chunk::Text(input.to_string())));
-                            }
-                        } else {
-                            chunks.push(Ok(Chunk::ToolCallStart {
-                                name: name.to_string(),
-                                id: block.id.clone(),
+                        chunks.push(Ok(Chunk::ToolCallStart {
+                            name: block.name.clone().unwrap_or_default(),
+                            id: block.id.clone(),
+                        }));
+                        if let Some(input) = &block.input {
+                            chunks.push(Ok(Chunk::ToolCallDelta {
+                                content: input.to_string(),
                             }));
-                            if let Some(input) = &block.input {
-                                chunks.push(Ok(Chunk::ToolCallDelta {
-                                    content: input.to_string(),
-                                }));
-                            }
                         }
                     }
                     _ => {}
@@ -787,6 +755,50 @@ data: {{\"type\":\"message_stop\"}}\n\n"
         message_server(serde_json::json!([{"type": "text", "text": "ok"}]), "end_turn").await
     }
 
+    /// A server that streams `events` between `message_start` and `message_stop`.
+    async fn sse_server(events: &[serde_json::Value]) -> MockServer {
+        let start = serde_json::json!({"type": "message_start", "message": {
+            "id": "msg_1",
+            "role": "assistant",
+            "model": "claude-haiku-5-5",
+            "usage": {"input_tokens": 5, "output_tokens": 0}
+        }});
+        let stop = serde_json::json!({"type": "message_stop"});
+        let mut sse = String::new();
+        for event in std::iter::once(&start).chain(events).chain([&stop]) {
+            let name = event["type"].as_str().unwrap();
+            sse.push_str(&format!("event: {name}\ndata: {event}\n\n"));
+        }
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/messages"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(sse))
+            .mount(&server)
+            .await;
+        server
+    }
+
+    fn block_start(block: serde_json::Value) -> serde_json::Value {
+        serde_json::json!({"type": "content_block_start", "index": 0, "content_block": block})
+    }
+
+    fn block_delta(delta: serde_json::Value) -> serde_json::Value {
+        serde_json::json!({"type": "content_block_delta", "index": 0, "delta": delta})
+    }
+
+    fn text_delta(text: &str) -> serde_json::Value {
+        block_delta(serde_json::json!({"type": "text_delta", "text": text}))
+    }
+
+    fn message_delta(stop_reason: &str) -> serde_json::Value {
+        serde_json::json!({
+            "type": "message_delta",
+            "delta": {"stop_reason": stop_reason},
+            "usage": {"output_tokens": 2}
+        })
+    }
+
     /// Run one request to completion and return its chunks.
     async fn run(server: &MockServer, model: &str, prompt: &Prompt, stream: bool) -> Vec<Chunk> {
         make_provider(&server.uri())
@@ -1041,124 +1053,111 @@ data: {\"type\":\"message_stop\"}\n\n";
             .unwrap();
     }
 
+    // --- Structured output requests ---
+
+    fn person_schema() -> serde_json::Value {
+        serde_json::json!({
+            "type": "object",
+            "properties": {"name": {"type": "string"}, "age": {"type": "integer"}},
+            "required": ["name", "age"],
+            "additionalProperties": false
+        })
+    }
+
+    #[tokio::test]
+    async fn schema_sent_as_output_config_format() {
+        let prompt = Prompt::new("John is 30").with_schema(person_schema());
+        let body = sent_body("claude-haiku-5-5", &prompt).await;
+        assert_eq!(
+            body["output_config"],
+            serde_json::json!({"format": {"type": "json_schema", "schema": person_schema()}})
+        );
+    }
+
+    #[tokio::test]
+    async fn schema_request_has_no_forced_tool() {
+        let prompt = Prompt::new("John is 30").with_schema(person_schema());
+        let body = sent_body("claude-haiku-5-5", &prompt).await;
+        assert_eq!(body.get("tools"), None);
+        assert_eq!(body.get("tool_choice"), None);
+    }
+
+    fn weather_tool() -> llm_core::Tool {
+        llm_core::Tool {
+            name: "get_weather".into(),
+            description: "Get weather".into(),
+            input_schema: serde_json::json!({"type": "object", "properties": {}}),
+        }
+    }
+
+    #[tokio::test]
+    async fn schema_and_tools_are_sent_together() {
+        let prompt = Prompt::new("Weather?")
+            .with_schema(person_schema())
+            .with_tools(vec![weather_tool()]);
+        let body = sent_body("claude-haiku-5-5", &prompt).await;
+        let names: Vec<&str> = body["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, ["get_weather"]);
+        assert_eq!(body["output_config"]["format"]["schema"], person_schema());
+    }
+
+    #[tokio::test]
+    async fn request_schema_is_closed() {
+        let prompt = Prompt::new("Hi").with_schema(serde_json::json!({
+            "type": "object",
+            "properties": {"address": {"type": "object", "properties": {}}}
+        }));
+        let body = sent_body("claude-haiku-5-5", &prompt).await;
+        let schema = &body["output_config"]["format"]["schema"];
+        assert_eq!(schema["additionalProperties"], false);
+        assert_eq!(schema["properties"]["address"]["additionalProperties"], false);
+    }
+
+    #[tokio::test]
+    async fn open_schema_is_rejected_without_sending_request() {
+        let server = ok_server().await;
+        let prompt = Prompt::new("Hi").with_schema(serde_json::json!({
+            "type": "object",
+            "additionalProperties": true
+        }));
+        let result = make_provider(&server.uri())
+            .execute("claude-haiku-5-5", &prompt, Some("sk-test"), false)
+            .await;
+        assert_eq!(server.received_requests().await.unwrap().len(), 0);
+        assert!(matches!(result.err(), Some(LlmError::Config(_))));
+    }
+
     // --- Structured output tests ---
 
     #[tokio::test]
     async fn non_streaming_schema_response() {
-        let server = MockServer::start().await;
-
-        let body = serde_json::json!({
-            "id": "msg_1",
-            "type": "message",
-            "role": "assistant",
-            "model": "claude-sonnet-4-6",
-            "content": [{
-                "type": "tool_use",
-                "id": "toolu_1",
-                "name": "_schema_output",
-                "input": {"name": "John", "age": 30}
-            }],
-            "stop_reason": "tool_use",
-            "usage": {"input_tokens": 20, "output_tokens": 15}
-        });
-
-        Mock::given(method("POST"))
-            .and(path("/v1/messages"))
-            .respond_with(
-                ResponseTemplate::new(200)
-                    .insert_header("content-type", "application/json")
-                    .set_body_json(&body),
-            )
-            .mount(&server)
-            .await;
-
-        let provider = make_provider(&server.uri());
-        let schema = serde_json::json!({
-            "type": "object",
-            "properties": {"name": {"type": "string"}, "age": {"type": "integer"}},
-            "required": ["name", "age"]
-        });
-        let prompt = Prompt::new("Extract from: John is 30").with_schema(schema);
-        let stream = provider
-            .execute("claude-sonnet-4-6", &prompt, Some("sk-test"), false)
-            .await
-            .unwrap();
-
-        let chunks: Vec<_> = stream
-            .collect::<Vec<_>>()
-            .await
-            .into_iter()
-            .map(|r| r.unwrap())
-            .collect();
-
-        let text = llm_core::collect_text(&chunks);
-        // Should be JSON text, not tool calls
-        let parsed: serde_json::Value = serde_json::from_str(&text).unwrap();
-        assert_eq!(parsed["name"], "John");
-        assert_eq!(parsed["age"], 30);
-
-        // Should NOT have any tool calls (schema output is transparent)
-        let tool_calls = llm_core::collect_tool_calls(&chunks);
-        assert!(tool_calls.is_empty());
+        let json = r#"{"name":"John","age":30}"#;
+        let content = serde_json::json!([{"type": "text", "text": json}]);
+        let server = message_server(content, "end_turn").await;
+        let prompt = Prompt::new("John is 30").with_schema(person_schema());
+        let chunks = run(&server, "claude-haiku-5-5", &prompt, false).await;
+        assert_eq!(llm_core::collect_text(&chunks), json);
+        assert!(llm_core::collect_tool_calls(&chunks).is_empty());
     }
 
     #[tokio::test]
     async fn streaming_schema_response() {
-        let server = MockServer::start().await;
-
-        let sse_body = "\
-event: message_start\n\
-data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-sonnet-4-6\",\"usage\":{\"input_tokens\":20,\"output_tokens\":0}}}\n\n\
-event: content_block_start\n\
-data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_1\",\"name\":\"_schema_output\",\"input\":{}}}\n\n\
-event: content_block_delta\n\
-data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"name\\\":\"}}\n\n\
-event: content_block_delta\n\
-data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"\\\"John\\\",\\\"age\\\":30}\"}}\n\n\
-event: content_block_stop\n\
-data: {\"type\":\"content_block_stop\",\"index\":0}\n\n\
-event: message_delta\n\
-data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":15}}\n\n\
-event: message_stop\n\
-data: {\"type\":\"message_stop\"}\n\n";
-
-        Mock::given(method("POST"))
-            .and(path("/v1/messages"))
-            .respond_with(
-                ResponseTemplate::new(200)
-                    .insert_header("content-type", "text/event-stream")
-                    .set_body_string(sse_body),
-            )
-            .mount(&server)
-            .await;
-
-        let provider = make_provider(&server.uri());
-        let schema = serde_json::json!({
-            "type": "object",
-            "properties": {"name": {"type": "string"}, "age": {"type": "integer"}},
-            "required": ["name", "age"]
-        });
-        let prompt = Prompt::new("Extract from: John is 30").with_schema(schema);
-        let stream = provider
-            .execute("claude-sonnet-4-6", &prompt, Some("sk-test"), true)
-            .await
-            .unwrap();
-
-        let chunks: Vec<_> = stream
-            .collect::<Vec<_>>()
-            .await
-            .into_iter()
-            .map(|r| r.unwrap())
-            .collect();
-
-        let text = llm_core::collect_text(&chunks);
-        let parsed: serde_json::Value = serde_json::from_str(&text).unwrap();
-        assert_eq!(parsed["name"], "John");
-        assert_eq!(parsed["age"], 30);
-
-        // Schema output should NOT produce tool calls
-        let tool_calls = llm_core::collect_tool_calls(&chunks);
-        assert!(tool_calls.is_empty());
+        let server = sse_server(&[
+            block_start(serde_json::json!({"type": "text", "text": ""})),
+            text_delta(r#"{"name":"#),
+            text_delta(r#""John","age":30}"#),
+            message_delta("end_turn"),
+        ])
+        .await;
+        let prompt = Prompt::new("John is 30").with_schema(person_schema());
+        let chunks = run(&server, "claude-haiku-5-5", &prompt, true).await;
+        assert_eq!(llm_core::collect_text(&chunks), r#"{"name":"John","age":30}"#);
+        assert!(llm_core::collect_tool_calls(&chunks).is_empty());
     }
 
     #[tokio::test]
