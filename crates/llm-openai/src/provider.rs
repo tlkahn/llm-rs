@@ -2,7 +2,7 @@ use async_trait::async_trait;
 use futures::{SinkExt, StreamExt};
 use llm_core::stream::{Chunk, ResponseStream};
 use llm_core::types::{ModelInfo, Prompt, Usage};
-use llm_core::{LlmError, Provider, Result, StopReason, removed_model_error};
+use llm_core::{LlmError, Provider, Result, StopReason};
 use reqwest::Client;
 
 use crate::messages::build_messages;
@@ -11,8 +11,6 @@ use crate::types::{
     ChatRequest, ChatResponse, ChatTool, ChatToolFunction, ErrorResponse, JsonSchemaFormat,
     ResponseFormat, StreamOptions,
 };
-
-const OFFICIAL_BASE_URL: &str = "https://api.openai.com";
 
 /// Listed models that cannot use tools over Chat Completions.
 const TOOLLESS_MODELS: &[&str] = &["gpt-6.1-terra", "gpt-6.2-sol", "gpt-6.3-astra"];
@@ -95,12 +93,6 @@ impl Provider for OpenAiProvider {
     }
 
     fn validate(&self, model: &str, prompt: &Prompt) -> Result<()> {
-        // Compatible servers may still offer a model OpenAI has shut down.
-        if self.base_url == OFFICIAL_BASE_URL
-            && let Some(err) = removed_model_error(model)
-        {
-            return Err(err);
-        }
         if !prompt.tools.is_empty() && TOOLLESS_MODELS.contains(&model) {
             return Err(LlmError::Model(format!(
                 "{model} does not support tools over Chat Completions. \
@@ -1389,14 +1381,10 @@ data: [DONE]\n\n";
     }
 
     #[test]
-    fn validate_rejects_removed_model_on_official_url() {
-        for url in ["https://api.openai.com", "https://api.openai.com/"] {
-            let err = make_provider(url).validate("gpt-4o", &Prompt::new("Hi")).err();
-            assert_eq!(
-                err.map(|e| e.to_string()),
-                llm_core::removed_model_error("gpt-4o").map(|e| e.to_string())
-            );
-        }
+    fn official_provider_accepts_default_model() {
+        let model = llm_core::Config::default().default_model;
+        let result = make_provider("https://api.openai.com").validate(&model, &Prompt::new("Hi"));
+        assert!(result.is_ok(), "{result:?}");
     }
 
     #[test]

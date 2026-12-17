@@ -21,7 +21,7 @@ pub use chain::{ChainEvent, ChainResult, ParallelConfig, ToolExecutor, chain};
 pub use config::{Config, KeyStore, Paths, parse_option_value, resolve_key};
 pub use error::{LlmError, Result};
 pub use retry::RetryConfig;
-pub use provider::{Provider, removed_model_error};
+pub use provider::Provider;
 pub use schema::{close_schema, multi_schema, parse_schema_dsl};
 pub use stream::{
     Chunk, ResponseStream, StopReason, collect_stop_reason, collect_text, collect_tool_calls,
