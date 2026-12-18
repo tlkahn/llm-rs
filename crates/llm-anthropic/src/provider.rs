@@ -96,6 +96,7 @@ impl Provider for AnthropicProvider {
     }
 
     fn validate(&self, model: &str, prompt: &Prompt) -> Result<()> {
+        llm_core::max_tokens_option(&prompt.options)?;
         if FIXED_TEMPERATURE_MODELS.contains(&model)
             && let Some(temperature) = prompt.options.get("temperature")
             && !temperature.is_null()
@@ -155,11 +156,8 @@ impl Provider for AnthropicProvider {
             .filter(|s| !s.is_empty())
             .map(|s| s.to_string());
 
-        let max_tokens = prompt
-            .options
-            .get("max_tokens")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(DEFAULT_MAX_TOKENS);
+        let max_tokens =
+            llm_core::max_tokens_option(&prompt.options)?.unwrap_or(DEFAULT_MAX_TOKENS);
 
         // Convert llm_core::Tool -> AnthropicTool
         let tools: Option<Vec<AnthropicTool>> = if prompt.tools.is_empty() {
@@ -884,6 +882,19 @@ data: {{\"type\":\"message_stop\"}}\n\n"
     async fn default_max_tokens_is_32000() {
         let body = sent_body("claude-haiku-5-5", &Prompt::new("Hi")).await;
         assert_eq!(body["max_tokens"], 32000);
+    }
+
+    #[tokio::test]
+    async fn whole_float_max_tokens_is_sent() {
+        let prompt = Prompt::new("Hi").with_option("max_tokens", serde_json::json!(50.0));
+        assert_eq!(sent_body("claude-haiku-5-5", &prompt).await["max_tokens"], 50);
+    }
+
+    #[test]
+    fn validate_rejects_invalid_max_tokens() {
+        let prompt = Prompt::new("Hi").with_option("max_tokens", serde_json::json!("lots"));
+        let result = make_provider("http://unused").validate("claude-haiku-5-5", &prompt);
+        assert!(matches!(result, Err(LlmError::Model(_))), "{result:?}");
     }
 
     #[tokio::test]

@@ -30,5 +30,5 @@ pub use stream::{
 pub use tools::BuiltinToolRegistry;
 pub use types::{
     Attachment, AttachmentSource, DEFAULT_IMAGE_MIME_TYPES, Message, ModelInfo, Options, Prompt,
-    Response, Role, Tool, ToolCall, ToolResult, Usage,
+    Response, Role, Tool, ToolCall, ToolResult, Usage, max_tokens_option,
 };

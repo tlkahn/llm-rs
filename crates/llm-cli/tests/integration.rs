@@ -2157,6 +2157,24 @@ async fn zero_chain_limit_does_not_log_an_old_answer() {
 }
 
 #[tokio::test]
+async fn invalid_max_tokens_fails_before_any_request() {
+    let server = MockServer::start().await;
+    for model in ["claude-haiku-5-5", "gpt-4o-mini"] {
+        let dir = TempDir::new().unwrap();
+        llm_with_dir(&dir)
+            .args(["prompt", "-m", model, "-o", "max_tokens", "lots", "Go"])
+            .env("ANTHROPIC_BASE_URL", server.uri())
+            .env("ANTHROPIC_API_KEY", "sk-ant-test")
+            .env("OPENAI_BASE_URL", server.uri())
+            .env("OPENAI_API_KEY", "sk-test")
+            .assert()
+            .code(2)
+            .stderr(predicate::str::contains("max_tokens"));
+    }
+    assert_eq!(server.received_requests().await.unwrap().len(), 0);
+}
+
+#[tokio::test]
 async fn prompt_schema_fails_when_cut_off_mid_call() {
     let reply = anthropic_sse(&[
         serde_json::json!({"type": "content_block_start", "index": 0,

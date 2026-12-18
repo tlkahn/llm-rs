@@ -202,6 +202,7 @@ impl Provider for OpenAiProvider {
     }
 
     fn validate(&self, model: &str, prompt: &Prompt) -> Result<()> {
+        llm_core::max_tokens_option(&prompt.options)?;
         if !prompt.tools.is_empty() && TOOLLESS_MODELS.contains(&model) {
             return Err(LlmError::Model(format!(
                 "{model} does not support tools over Chat Completions. \
@@ -281,7 +282,7 @@ impl Provider for OpenAiProvider {
             },
         });
 
-        let max_tokens = prompt.options.get("max_tokens").and_then(|v| v.as_u64());
+        let max_tokens = llm_core::max_tokens_option(&prompt.options)?;
         let mut request = ChatRequest {
             model: model.to_string(),
             messages,
@@ -1333,6 +1334,20 @@ data: [DONE]\n\n";
             assert_eq!(body["max_completion_tokens"], 50, "{model}");
             assert!(body.get("max_tokens").is_none(), "{model}");
         }
+    }
+
+    #[tokio::test]
+    async fn whole_float_max_tokens_is_sent() {
+        let prompt = Prompt::new("Hi").with_option("max_tokens", serde_json::json!(50.0));
+        assert_eq!(sent_body("gpt-6-luna", &prompt).await["max_completion_tokens"], 50);
+        assert_eq!(sent_body("qwen3-coder", &prompt).await["max_tokens"], 50);
+    }
+
+    #[test]
+    fn validate_rejects_invalid_max_tokens() {
+        let prompt = Prompt::new("Hi").with_option("max_tokens", serde_json::json!("lots"));
+        let result = make_provider("http://unused").validate("gpt-6-luna", &prompt);
+        assert!(matches!(result, Err(LlmError::Model(_))), "{result:?}");
     }
 
     #[tokio::test]
