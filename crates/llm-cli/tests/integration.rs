@@ -1857,6 +1857,14 @@ fn openai_record_call(index: u32, id: &str, arguments: &str) -> serde_json::Valu
 async fn stream_openai_with_record_tool(
     first_reply: String,
 ) -> (assert_cmd::assert::Assert, String, Vec<serde_json::Value>) {
+    stream_openai_with_tool("record", first_reply).await
+}
+
+/// The same with `tool` enabled instead. The `record` tool is still installed.
+async fn stream_openai_with_tool(
+    tool: &str,
+    first_reply: String,
+) -> (assert_cmd::assert::Assert, String, Vec<serde_json::Value>) {
     let server = MockServer::start().await;
     let dir = TempDir::new().unwrap();
     let record_file = dir.path().join("calls");
@@ -1874,7 +1882,7 @@ async fn stream_openai_with_record_tool(
         .await;
 
     let assert = llm_with_dir(&dir)
-        .args(["prompt", "-n", "-m", "gpt-4o-mini", "-T", "record", "--sequential-tools", "Go"])
+        .args(["prompt", "-n", "-m", "gpt-4o-mini", "-T", tool, "--sequential-tools", "Go"])
         .env("PATH", path_with_fixtures())
         .env("RECORD_FILE", &record_file)
         .env("OPENAI_BASE_URL", server.uri())
@@ -1964,6 +1972,18 @@ async fn tool_call_after_the_finish_reason_does_not_run() {
     assert_eq!(calls, "", "the tool ran");
     run.code(3)
         .stderr(predicate::str::contains("the stream ended before the reply was complete"));
+}
+
+#[tokio::test]
+async fn tool_that_was_not_selected_does_not_run() {
+    let reply = openai_tool_call_stream(&[openai_record_call(0, "call_1", "{}")]);
+    let (run, calls, requests) = stream_openai_with_tool("llm_version", reply).await;
+    assert_eq!(calls, "", "the tool ran");
+    run.success().stdout(predicate::str::contains("Done."));
+    let result = requests[1]["messages"].as_array().unwrap().last().unwrap();
+    assert_eq!(result["tool_call_id"], "call_1");
+    let content = result["content"].as_str().unwrap();
+    assert!(content.contains("unknown tool: record"), "{content}");
 }
 
 #[tokio::test]

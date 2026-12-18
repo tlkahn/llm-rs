@@ -7,7 +7,7 @@ use crate::provider::Provider;
 use crate::stream::{
     Chunk, StopReason, collect_stop_reason, collect_text, collect_usage, try_collect_tool_calls,
 };
-use crate::types::{Message, Prompt, ToolCall, ToolResult, Usage};
+use crate::types::{Message, Prompt, Tool, ToolCall, ToolResult, Usage};
 
 /// Trait for executing tool calls. Implement this to provide tool execution logic.
 ///
@@ -49,9 +49,31 @@ impl Default for ParallelConfig {
     }
 }
 
+/// Run a tool call, if the prompt offered that tool.
+///
+/// The name comes from the model, and an executor may know more tools than the
+/// user enabled. An unknown name is an error for the model and not for the
+/// chain, so that the model can correct itself.
+async fn execute_offered(
+    executor: &dyn ToolExecutor,
+    offered: &[Tool],
+    call: &ToolCall,
+) -> ToolResult {
+    if offered.iter().any(|tool| tool.name == call.name) {
+        return executor.execute(call).await;
+    }
+    ToolResult {
+        name: call.name.clone(),
+        output: String::new(),
+        tool_call_id: call.tool_call_id.clone(),
+        error: Some(format!("unknown tool: {}", call.name)),
+    }
+}
+
 /// Dispatch a batch of tool calls, returning results in input order.
 async fn dispatch_tools(
     executor: &dyn ToolExecutor,
+    offered: &[Tool],
     calls: &[ToolCall],
     parallel: &ParallelConfig,
 ) -> Vec<ToolResult> {
@@ -59,7 +81,7 @@ async fn dispatch_tools(
     if !parallel.enabled || calls.len() <= 1 {
         let mut out = Vec::with_capacity(calls.len());
         for call in calls {
-            out.push(executor.execute(call).await);
+            out.push(execute_offered(executor, offered, call).await);
         }
         return out;
     }
@@ -69,7 +91,7 @@ async fn dispatch_tools(
     // executor.execute(c)).buffered(n)` trips the elided lifetimes inside
     // the async_trait-returned boxed future. Collecting first puts all
     // borrows under a single lifetime tied to the enclosing `async fn`.
-    let futs: Vec<_> = calls.iter().map(|c| executor.execute(c)).collect();
+    let futs: Vec<_> = calls.iter().map(|c| execute_offered(executor, offered, c)).collect();
     match parallel.max_concurrent {
         Some(n) if n > 0 => {
             futures::stream::iter(futs)
@@ -340,7 +362,7 @@ pub async fn chain(
         }
 
         // Execute tool calls (parallel by default, order-preserving).
-        let tool_results = dispatch_tools(executor, &tool_calls, &parallel).await;
+        let tool_results = dispatch_tools(executor, &initial_prompt.tools, &tool_calls, &parallel).await;
 
         all_tool_results.extend(tool_results.clone());
 
@@ -363,7 +385,7 @@ pub async fn chain(
 mod tests {
     use super::*;
     use crate::stream::ResponseStream;
-    use crate::types::{ModelInfo, Tool};
+    use crate::types::ModelInfo;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
 
@@ -1625,6 +1647,27 @@ mod tests {
         let (result, runs) = run_counting_tools(arguments_before_call("")).await;
         assert!(result.is_ok());
         assert_eq!(runs, 1);
+    }
+
+    #[tokio::test]
+    async fn chain_does_not_run_a_tool_that_was_not_offered() {
+        let (result, runs) = run_counting_tools(tool_call_response("other", "tc_1", "{}")).await;
+        assert_eq!(runs, 0, "the tool ran");
+        let tool_result = &result.unwrap().tool_results[0];
+        assert_eq!(tool_result.error.as_deref(), Some("unknown tool: other"));
+        assert_eq!(tool_result.tool_call_id.as_deref(), Some("tc_1"));
+    }
+
+    #[tokio::test]
+    async fn unoffered_call_does_not_stop_the_others() {
+        let mut reply = tool_call_response("other", "tc_1", "{}");
+        reply.pop(); // `Done`
+        reply.extend(tool_call_response("test_tool", "tc_2", "{}"));
+        let (result, runs) = run_counting_tools(reply).await;
+        assert_eq!(runs, 1);
+        let results = result.unwrap().tool_results;
+        let errors: Vec<_> = results.iter().map(|r| r.error.as_deref()).collect();
+        assert_eq!(errors, [Some("unknown tool: other"), None]);
     }
 
     // --- Schema with tools ---
