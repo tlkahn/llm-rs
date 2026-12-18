@@ -17,7 +17,7 @@ pub use agent::{
     resolve_agent_tools,
 };
 pub use attachment::{ResolvedAttachment, ResolvedImageBlock, resolve_attachments, resolve_prompt_paths, resolve_to_base64};
-pub use chain::{ChainEvent, ChainResult, ParallelConfig, ToolExecutor, chain};
+pub use chain::{ChainError, ChainEvent, ChainResult, MissingAnswer, ParallelConfig, ToolExecutor, chain};
 pub use config::{Config, KeyStore, Paths, parse_option_value, resolve_key};
 pub use error::{LlmError, Result};
 pub use retry::RetryConfig;
@@ -30,5 +30,5 @@ pub use stream::{
 pub use tools::BuiltinToolRegistry;
 pub use types::{
     Attachment, AttachmentSource, DEFAULT_IMAGE_MIME_TYPES, Message, ModelInfo, Options, Prompt,
-    Response, Role, Tool, ToolCall, ToolResult, Usage,
+    Response, Role, Tool, ToolCall, ToolResult, Usage, max_tokens_option,
 };

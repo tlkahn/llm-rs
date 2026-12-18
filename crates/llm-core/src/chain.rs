@@ -2,11 +2,12 @@ use async_trait::async_trait;
 use futures::StreamExt;
 use serde::{Deserialize, Serialize};
 
+use crate::error::LlmError;
 use crate::provider::Provider;
 use crate::stream::{
-    Chunk, StopReason, collect_stop_reason, collect_text, collect_tool_calls, collect_usage,
+    Chunk, StopReason, collect_stop_reason, collect_text, collect_usage, try_collect_tool_calls,
 };
-use crate::types::{Message, Prompt, ToolCall, ToolResult, Usage};
+use crate::types::{Message, Prompt, Role, Tool, ToolCall, ToolResult, Usage};
 
 /// Trait for executing tool calls. Implement this to provide tool execution logic.
 ///
@@ -48,9 +49,31 @@ impl Default for ParallelConfig {
     }
 }
 
+/// Run a tool call, if the prompt offered that tool.
+///
+/// The name comes from the model, and an executor may know more tools than the
+/// user enabled. An unknown name is an error for the model and not for the
+/// chain, so that the model can correct itself.
+async fn execute_offered(
+    executor: &dyn ToolExecutor,
+    offered: &[Tool],
+    call: &ToolCall,
+) -> ToolResult {
+    if offered.iter().any(|tool| tool.name == call.name) {
+        return executor.execute(call).await;
+    }
+    ToolResult {
+        name: call.name.clone(),
+        output: String::new(),
+        tool_call_id: call.tool_call_id.clone(),
+        error: Some(format!("unknown tool: {}", call.name)),
+    }
+}
+
 /// Dispatch a batch of tool calls, returning results in input order.
 async fn dispatch_tools(
     executor: &dyn ToolExecutor,
+    offered: &[Tool],
     calls: &[ToolCall],
     parallel: &ParallelConfig,
 ) -> Vec<ToolResult> {
@@ -58,7 +81,7 @@ async fn dispatch_tools(
     if !parallel.enabled || calls.len() <= 1 {
         let mut out = Vec::with_capacity(calls.len());
         for call in calls {
-            out.push(executor.execute(call).await);
+            out.push(execute_offered(executor, offered, call).await);
         }
         return out;
     }
@@ -68,7 +91,7 @@ async fn dispatch_tools(
     // executor.execute(c)).buffered(n)` trips the elided lifetimes inside
     // the async_trait-returned boxed future. Collecting first puts all
     // borrows under a single lifetime tied to the enclosing `async fn`.
-    let futs: Vec<_> = calls.iter().map(|c| executor.execute(c)).collect();
+    let futs: Vec<_> = calls.iter().map(|c| execute_offered(executor, offered, c)).collect();
     match parallel.max_concurrent {
         Some(n) if n > 0 => {
             futures::stream::iter(futs)
@@ -112,7 +135,21 @@ pub enum ChainEvent {
     },
 }
 
+/// Why a chain with a schema stopped without an answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MissingAnswer {
+    /// The chain limit or the budget was reached during a tool turn.
+    StillCallingTools,
+    /// The token limit cut off the last reply.
+    CutOff,
+    /// The last reply had no text.
+    Empty,
+    /// The last reply was not a single JSON document.
+    NotJson,
+}
+
 /// Result of a chain loop execution.
+#[derive(Debug)]
 pub struct ChainResult {
     /// All chunks from all iterations.
     pub chunks: Vec<Chunk>,
@@ -127,6 +164,86 @@ pub struct ChainResult {
     pub messages: Vec<Message>,
     /// Why the final iteration stopped, if the provider reported it.
     pub stop_reason: Option<StopReason>,
+    /// Set if the prompt had a schema but the chain stopped without an answer.
+    /// See [`ChainResult::ensure_answer`].
+    pub missing_answer: Option<MissingAnswer>,
+    /// How many of `messages` came from the prompt.
+    history_len: usize,
+}
+
+impl ChainResult {
+    /// The text to log for this chain. This is the output, or the last reply if
+    /// it was left out of the output because it is not an answer.
+    pub fn reply_text(&self) -> String {
+        let new_messages = &self.messages[self.history_len..];
+        let last_reply = new_messages.iter().rfind(|m| m.role == Role::Assistant);
+        match last_reply {
+            Some(reply) if self.missing_answer.is_some() => reply.content.clone(),
+            _ => collect_text(&self.chunks),
+        }
+    }
+
+    /// Fail if the prompt had a schema and the chain stopped before the model
+    /// gave its answer. Callers with tools and a schema should check this
+    /// before using the text.
+    pub fn ensure_answer(&self) -> crate::Result<()> {
+        let cause = match self.missing_answer {
+            None => return Ok(()),
+            Some(MissingAnswer::StillCallingTools) => {
+                "the chain limit or budget was reached while the model was still calling tools"
+            }
+            Some(MissingAnswer::CutOff) => {
+                "the reply was cut off by the token limit (raise max_tokens)"
+            }
+            Some(MissingAnswer::Empty) => "the model returned an empty reply",
+            Some(MissingAnswer::NotJson) => "the reply is not valid JSON",
+        };
+        Err(LlmError::Config(format!(
+            "no answer matching the schema: {cause}"
+        )))
+    }
+}
+
+/// Why a chain failed, and what it had done by then.
+#[derive(Debug)]
+pub struct ChainError {
+    pub source: LlmError,
+    /// The completed iterations, if any of them ran tools.
+    pub completed: Option<Box<ChainResult>>,
+}
+
+impl ChainError {
+    /// Split the outcome of a chain into the work to log and the error to
+    /// return after that, because tools may have run before the failure. A
+    /// missing answer counts as an error. See [`ChainResult::ensure_answer`].
+    ///
+    /// Returns the error directly if there is nothing to log.
+    pub fn split(
+        outcome: Result<ChainResult, ChainError>,
+    ) -> crate::Result<(ChainResult, Option<LlmError>)> {
+        match outcome {
+            Ok(result) => {
+                let failure = result.ensure_answer().err();
+                Ok((result, failure))
+            }
+            Err(ChainError { source, completed: Some(result) }) => Ok((*result, Some(source))),
+            Err(ChainError { source, completed: None }) => Err(source),
+        }
+    }
+}
+
+impl std::fmt::Display for ChainError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.source.fmt(f)
+    }
+}
+
+impl std::error::Error for ChainError {}
+
+impl From<ChainError> for LlmError {
+    fn from(error: ChainError) -> Self {
+        error.source
+    }
 }
 
 /// Run a chain loop: execute -> collect tool calls -> execute tools -> repeat.
@@ -137,7 +254,15 @@ pub struct ChainResult {
 /// - `chain_limit` iterations are reached
 /// - `budget` is exceeded (graceful stop after completing current iteration)
 ///
-/// `on_chunk` is called for every chunk from every iteration.
+/// Fails without running any tool of a reply if one of its tool calls has
+/// arguments that are not valid JSON. If a later iteration fails, the error
+/// holds the completed ones. Callers that log should use [`ChainError::split`].
+///
+/// `on_chunk` is called for every chunk from every iteration. The exception is
+/// a prompt with both a schema and tools: its text must be a single JSON
+/// document, so text that comes with tool calls and an answer that is not
+/// complete JSON are left out of the output, and each iteration's chunks are
+/// passed on once it completes. The message history keeps all text.
 ///
 /// The chain accumulates a `Vec<Message>` across iterations so that each
 /// provider call sees the full conversation history (user, assistant+tools,
@@ -155,34 +280,75 @@ pub async fn chain(
     on_event: Option<&mut dyn FnMut(&ChainEvent)>,
     budget: Option<u64>,
     parallel: ParallelConfig,
-) -> crate::Result<ChainResult> {
-    let mut all_chunks = Vec::new();
-    let mut all_tool_results = Vec::new();
-    let mut on_event = on_event;
-    let mut cumulative_usage: Option<Usage> = None;
-    let mut budget_exhausted = false;
-    let mut stop_reason = None;
-
-    // Seed messages from initial prompt
-    let mut messages: Vec<Message> = if initial_prompt.messages.is_empty() {
+) -> Result<ChainResult, ChainError> {
+    let messages = if initial_prompt.messages.is_empty() {
         vec![Message::user(&initial_prompt.text)]
     } else {
         initial_prompt.messages.clone()
     };
+    let mut result = ChainResult {
+        chunks: Vec::new(),
+        tool_results: Vec::new(),
+        total_usage: None,
+        budget_exhausted: false,
+        history_len: messages.len(),
+        messages,
+        stop_reason: None,
+        // Stays set if the loop ends on a tool turn.
+        missing_answer: initial_prompt
+            .schema
+            .is_some()
+            .then_some(MissingAnswer::StillCallingTools),
+    };
+    let outcome = run_iterations(
+        &mut result, provider, model, &initial_prompt, key, stream, executor, chain_limit,
+        on_chunk, on_event, budget, parallel,
+    )
+    .await;
+    match outcome {
+        Ok(()) => Ok(result),
+        Err(source) => {
+            let ran_tools = !result.tool_results.is_empty();
+            let completed = ran_tools.then(|| Box::new(result));
+            Err(ChainError { source, completed })
+        }
+    }
+}
+
+/// The loop of [`chain`]. `result` holds the state, and changes only once an
+/// iteration is complete.
+#[allow(clippy::too_many_arguments)]
+async fn run_iterations(
+    result: &mut ChainResult,
+    provider: &dyn Provider,
+    model: &str,
+    initial_prompt: &Prompt,
+    key: Option<&str>,
+    stream: bool,
+    executor: &dyn ToolExecutor,
+    chain_limit: usize,
+    on_chunk: &mut dyn FnMut(&Chunk),
+    mut on_event: Option<&mut dyn FnMut(&ChainEvent)>,
+    budget: Option<u64>,
+    parallel: ParallelConfig,
+) -> crate::Result<()> {
+    // With a schema the output must be one JSON document, so remarks the model
+    // makes before a tool call are kept out of it.
+    let final_text_only = initial_prompt.schema.is_some() && !initial_prompt.tools.is_empty();
 
     for iteration in 1..=chain_limit {
         if let Some(cb) = &mut on_event {
             cb(&ChainEvent::IterationStart {
                 iteration,
                 limit: chain_limit,
-                messages: messages.clone(),
+                messages: result.messages.clone(),
             });
         }
 
         // Build prompt with accumulated messages + preserved metadata
         let mut prompt = Prompt::new(&initial_prompt.text)
             .with_tools(initial_prompt.tools.clone())
-            .with_messages(messages.clone())
+            .with_messages(result.messages.clone())
             .with_attachments(initial_prompt.attachments.clone());
         prompt.options = initial_prompt.options.clone();
         if let Some(system) = &initial_prompt.system {
@@ -197,16 +363,34 @@ pub async fn chain(
         let mut iteration_chunks = Vec::new();
         let mut pinned = std::pin::pin!(response_stream);
 
-        while let Some(result) = pinned.next().await {
-            let chunk = result?;
-            on_chunk(&chunk);
+        while let Some(chunk) = pinned.next().await {
+            let chunk = chunk?;
+            if !final_text_only {
+                on_chunk(&chunk);
+            }
             iteration_chunks.push(chunk);
         }
 
+        let stop_reason = collect_stop_reason(&iteration_chunks);
+        let text = collect_text(&iteration_chunks);
+        // What keeps the text from being an answer, if this is the final turn of
+        // a schema prompt. The text before a cut-off call is a remark. Text
+        // without a call can hit the limit right after its closing brace, so it
+        // only counts as cut off if it is not complete JSON. A refusal is the
+        // model's final word, even without any text.
+        let started_call =
+            iteration_chunks.iter().any(|c| matches!(c, Chunk::ToolCallStart { .. }));
+        let is_json = serde_json::from_str::<serde_json::Value>(&text).is_ok();
+        let answer_problem = match stop_reason {
+            Some(StopReason::Refusal) => None,
+            Some(StopReason::MaxTokens) if started_call || !is_json => Some(MissingAnswer::CutOff),
+            _ if is_json => None,
+            _ if text.trim().is_empty() => Some(MissingAnswer::Empty),
+            _ => Some(MissingAnswer::NotJson),
+        };
         // A reply that was cut off or refused may hold partial tool calls. They
         // must not run, and keeping them without results would make the history
         // invalid for the next request.
-        stop_reason = collect_stop_reason(&iteration_chunks);
         if matches!(
             stop_reason,
             Some(StopReason::MaxTokens | StopReason::Refusal)
@@ -216,40 +400,51 @@ pub async fn chain(
             });
         }
 
-        let tool_calls = collect_tool_calls(&iteration_chunks);
+        // One malformed call fails the whole reply, before any tool runs.
+        let tool_calls = try_collect_tool_calls(&iteration_chunks)?;
         let usage = collect_usage(&iteration_chunks);
-        let text = collect_text(&iteration_chunks);
 
+        result.stop_reason = stop_reason;
         // Accumulate usage
-        cumulative_usage = match (&cumulative_usage, &usage) {
+        result.total_usage = match (&result.total_usage, &usage) {
             (Some(cum), Some(iter_usage)) => Some(cum.add(iter_usage)),
             (None, Some(iter_usage)) => Some(iter_usage.clone()),
             (cum, None) => cum.clone(),
         };
 
+        // Whether the text is the answer is only known once the reply is
+        // complete.
+        if final_text_only {
+            if !tool_calls.is_empty() || answer_problem.is_some() {
+                iteration_chunks.retain(|c| !matches!(c, Chunk::Text(_)));
+            }
+            iteration_chunks.iter().for_each(&mut *on_chunk);
+        }
+
         if let Some(cb) = &mut on_event {
             cb(&ChainEvent::IterationEnd {
                 iteration,
                 usage: usage.clone(),
-                cumulative_usage: cumulative_usage.clone(),
+                cumulative_usage: result.total_usage.clone(),
                 tool_calls: tool_calls.clone(),
             });
         }
 
-        all_chunks.extend(iteration_chunks);
+        result.chunks.extend(iteration_chunks);
 
         // Append assistant message to history
-        messages.push(Message::assistant_with_tool_calls(&text, tool_calls.clone()));
+        result.messages.push(Message::assistant_with_tool_calls(&text, tool_calls.clone()));
 
         if tool_calls.is_empty() {
+            result.missing_answer = result.missing_answer.and(answer_problem);
             break;
         }
 
         // Check budget after completing the iteration
-        if let (Some(b), Some(cum)) = (budget, &cumulative_usage)
+        if let (Some(b), Some(cum)) = (budget, &result.total_usage)
             && cum.total() >= b
         {
-            budget_exhausted = true;
+            result.budget_exhausted = true;
             if let Some(cb) = &mut on_event {
                 cb(&ChainEvent::BudgetExhausted {
                     cumulative_usage: cum.clone(),
@@ -260,30 +455,22 @@ pub async fn chain(
         }
 
         // Execute tool calls (parallel by default, order-preserving).
-        let tool_results = dispatch_tools(executor, &tool_calls, &parallel).await;
+        let tool_results = dispatch_tools(executor, &initial_prompt.tools, &tool_calls, &parallel).await;
 
-        all_tool_results.extend(tool_results.clone());
+        result.tool_results.extend(tool_results.clone());
 
         // Append tool results to history
-        messages.push(Message::tool_results(tool_results));
+        result.messages.push(Message::tool_results(tool_results));
     }
 
-    Ok(ChainResult {
-        chunks: all_chunks,
-        tool_results: all_tool_results,
-        total_usage: cumulative_usage,
-        budget_exhausted,
-        messages,
-        stop_reason,
-    })
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::error::LlmError;
     use crate::stream::ResponseStream;
-    use crate::types::{ModelInfo, Tool};
+    use crate::types::ModelInfo;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
 
@@ -1469,5 +1656,428 @@ mod tests {
                 Chunk::Done,
             ]
         );
+    }
+
+    // --- Malformed tool arguments ---
+
+    /// Counts how often a tool runs.
+    #[derive(Default)]
+    struct CountingExecutor(AtomicUsize);
+
+    #[cfg_attr(not(target_arch = "wasm32"), async_trait)]
+    #[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
+    impl ToolExecutor for CountingExecutor {
+        async fn execute(&self, call: &ToolCall) -> ToolResult {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            MockExecutor.execute(call).await
+        }
+    }
+
+    /// Run a chain on one complete reply. Returns the outcome and the number of
+    /// tool runs.
+    async fn run_counting_tools(reply: Vec<Chunk>) -> (crate::Result<ChainResult>, usize) {
+        let provider = MockProvider::new(vec![with_stop(reply, StopReason::ToolUse)]);
+        let executor = CountingExecutor::default();
+        let result = chain(
+            &provider, "mock-model", Prompt::new("Go").with_tools(vec![make_tool()]), None, false,
+            &executor, 1, &mut |_| {}, None, None, ParallelConfig::default(),
+        ).await;
+        (result.map_err(LlmError::from), executor.0.into_inner())
+    }
+
+    #[tokio::test]
+    async fn chain_fails_on_malformed_tool_arguments() {
+        let (result, runs) =
+            run_counting_tools(tool_call_response("test_tool", "tc_1", "{\"lab")).await;
+        assert_eq!(runs, 0, "the tool ran");
+        let Err(LlmError::Provider(message)) = result else {
+            panic!("expected a provider error");
+        };
+        assert!(
+            message.starts_with("the arguments of tool call \"test_tool\" are not valid JSON: "),
+            "{message}"
+        );
+    }
+
+    #[tokio::test]
+    async fn one_malformed_call_stops_the_others() {
+        let mut reply = tool_call_response("test_tool", "tc_1", "{}");
+        reply.pop(); // `Done`
+        reply.extend(tool_call_response("test_tool", "tc_2", "{\"lab"));
+        let (result, runs) = run_counting_tools(reply).await;
+        assert_eq!(runs, 0, "a tool ran");
+        assert!(matches!(result, Err(LlmError::Provider(_))));
+    }
+
+    /// Arguments, then a call that has none of its own.
+    fn arguments_before_call(arguments: &str) -> Vec<Chunk> {
+        let mut reply = tool_call_response("test_tool", "tc_1", "");
+        reply.insert(0, Chunk::ToolCallDelta { content: arguments.into() });
+        reply
+    }
+
+    #[tokio::test]
+    async fn chain_fails_on_arguments_before_any_call() {
+        let (result, runs) =
+            run_counting_tools(arguments_before_call("{\"label\":\"stray\"}")).await;
+        assert_eq!(runs, 0, "the tool ran");
+        assert_eq!(
+            result.err().map(|e| e.to_string()).as_deref(),
+            Some("provider error: received tool call arguments before the start of a call")
+        );
+    }
+
+    #[tokio::test]
+    async fn empty_arguments_before_a_call_are_ignored() {
+        let (result, runs) = run_counting_tools(arguments_before_call("")).await;
+        assert!(result.is_ok());
+        assert_eq!(runs, 1);
+    }
+
+    #[tokio::test]
+    async fn chain_does_not_run_a_tool_that_was_not_offered() {
+        let (result, runs) = run_counting_tools(tool_call_response("other", "tc_1", "{}")).await;
+        assert_eq!(runs, 0, "the tool ran");
+        let tool_result = &result.unwrap().tool_results[0];
+        assert_eq!(tool_result.error.as_deref(), Some("unknown tool: other"));
+        assert_eq!(tool_result.tool_call_id.as_deref(), Some("tc_1"));
+    }
+
+    #[tokio::test]
+    async fn unoffered_call_does_not_stop_the_others() {
+        let mut reply = tool_call_response("other", "tc_1", "{}");
+        reply.pop(); // `Done`
+        reply.extend(tool_call_response("test_tool", "tc_2", "{}"));
+        let (result, runs) = run_counting_tools(reply).await;
+        assert_eq!(runs, 1);
+        let results = result.unwrap().tool_results;
+        let errors: Vec<_> = results.iter().map(|r| r.error.as_deref()).collect();
+        assert_eq!(errors, [Some("unknown tool: other"), None]);
+    }
+
+    /// Run a chain whose replies are `replies` and expect it to fail.
+    async fn failed_chain(replies: Vec<Vec<Chunk>>) -> ChainError {
+        chain(
+            &MockProvider::new(replies), "mock-model",
+            Prompt::new("Go").with_tools(vec![make_tool()]), None, false,
+            &MockExecutor, 5, &mut |_| {}, None, None, ParallelConfig::default(),
+        ).await.unwrap_err()
+    }
+
+    #[tokio::test]
+    async fn chain_error_keeps_completed_iterations() {
+        let error = failed_chain(vec![
+            tool_call_response("test_tool", "tc_1", "{}"),
+            tool_call_response("test_tool", "tc_2", "{\"lab"),
+        ])
+        .await;
+        assert!(matches!(error.source, LlmError::Provider(_)));
+        let completed = error.completed.expect("the first iteration is lost");
+        assert_eq!(completed.tool_results.len(), 1);
+        assert_eq!(crate::stream::collect_tool_calls(&completed.chunks).len(), 1);
+        assert_eq!(completed.messages.last().unwrap().role, Role::Tool);
+    }
+
+    #[tokio::test]
+    async fn chain_error_without_tool_runs_keeps_nothing() {
+        let error = failed_chain(vec![tool_call_response("test_tool", "tc_1", "{\"lab")]).await;
+        assert!(error.completed.is_none());
+    }
+
+    // --- Schema with tools ---
+
+    /// Text, then a tool call in the same reply. Uses 15 tokens.
+    fn text_then_tool_call(text: &str) -> Vec<Chunk> {
+        let mut chunks = tool_call_response_with_usage("test_tool", "tc_1", "{}", 10, 5);
+        chunks.insert(0, Chunk::Text(text.into()));
+        chunks
+    }
+
+    /// Run a chain with one tool. Returns the result and the text that
+    /// `on_chunk` saw.
+    async fn run_with_tool(
+        prompt: Prompt,
+        responses: Vec<Vec<Chunk>>,
+        chain_limit: usize,
+        budget: Option<u64>,
+    ) -> (ChainResult, String) {
+        let provider = MockProvider::new(responses);
+        let mut streamed = String::new();
+        let result = chain(
+            &provider, "mock-model", prompt.with_tools(vec![make_tool()]), None, false,
+            &MockExecutor, chain_limit,
+            &mut |c| {
+                if let Chunk::Text(t) = c {
+                    streamed.push_str(t);
+                }
+            },
+            None, budget, ParallelConfig::default(),
+        ).await.unwrap();
+        (result, streamed)
+    }
+
+    fn schema_prompt() -> Prompt {
+        Prompt::new("Go").with_schema(serde_json::json!({"type": "object"}))
+    }
+
+    #[tokio::test]
+    async fn chain_with_schema_returns_only_final_text() {
+        let responses = vec![text_then_tool_call("Let me check. "), text_response("{}")];
+        let (result, _) = run_with_tool(schema_prompt(), responses, 5, None).await;
+        assert_eq!(collect_text(&result.chunks), "{}");
+    }
+
+    #[tokio::test]
+    async fn chain_with_schema_streams_only_final_text() {
+        let responses = vec![text_then_tool_call("Let me check. "), text_response("{}")];
+        let (_, streamed) = run_with_tool(schema_prompt(), responses, 5, None).await;
+        assert_eq!(streamed, "{}");
+    }
+
+    #[tokio::test]
+    async fn chain_with_schema_keeps_early_text_in_history() {
+        let responses = vec![text_then_tool_call("Let me check. "), text_response("{}")];
+        let (result, _) = run_with_tool(schema_prompt(), responses, 5, None).await;
+        assert_eq!(result.messages[1].content, "Let me check. ");
+        assert_eq!(result.messages[1].tool_calls.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn chain_with_schema_omits_tool_turn_text_at_chain_limit() {
+        let responses = vec![text_then_tool_call("Let me check.")];
+        let (result, streamed) = run_with_tool(schema_prompt(), responses, 1, None).await;
+        assert_eq!(collect_text(&result.chunks), "");
+        assert_eq!(streamed, "");
+        assert_eq!(result.messages[1].content, "Let me check.");
+    }
+
+    #[tokio::test]
+    async fn chain_with_schema_omits_tool_turn_text_when_budget_runs_out() {
+        let responses = vec![text_then_tool_call("Let me check.")];
+        let (result, streamed) = run_with_tool(schema_prompt(), responses, 5, Some(10)).await;
+        assert!(result.budget_exhausted);
+        assert_eq!(collect_text(&result.chunks), "");
+        assert_eq!(streamed, "");
+        assert_eq!(result.messages[1].content, "Let me check.");
+    }
+
+    #[tokio::test]
+    async fn ensure_answer_fails_at_chain_limit() {
+        let responses = vec![text_then_tool_call("Let me check.")];
+        let (result, _) = run_with_tool(schema_prompt(), responses, 1, None).await;
+        assert_eq!(
+            result.ensure_answer().err().map(|e| e.to_string()).as_deref(),
+            Some(
+                "config error: no answer matching the schema: the chain limit or budget \
+                 was reached while the model was still calling tools"
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn ensure_answer_fails_when_budget_runs_out() {
+        let responses = vec![text_then_tool_call("Let me check.")];
+        let (result, _) = run_with_tool(schema_prompt(), responses, 5, Some(10)).await;
+        assert!(result.budget_exhausted);
+        assert!(matches!(result.ensure_answer(), Err(LlmError::Config(_))));
+    }
+
+    #[tokio::test]
+    async fn ensure_answer_passes_with_an_answer() {
+        let responses = vec![text_then_tool_call("Let me check."), text_response("{}")];
+        let (result, _) = run_with_tool(schema_prompt(), responses, 2, None).await;
+        assert!(result.ensure_answer().is_ok());
+    }
+
+    #[tokio::test]
+    async fn ensure_answer_passes_at_chain_limit_without_schema() {
+        let responses = vec![text_then_tool_call("Let me check.")];
+        let (result, _) = run_with_tool(Prompt::new("Go"), responses, 1, None).await;
+        assert!(result.ensure_answer().is_ok());
+    }
+
+    /// Text and a partial tool call, cut off by the token limit.
+    fn cut_off_call(text: &str) -> Vec<Chunk> {
+        with_stop(text_then_tool_call(text), StopReason::MaxTokens)
+    }
+
+    #[tokio::test]
+    async fn chain_with_schema_omits_text_of_cut_off_tool_call() {
+        let responses = vec![cut_off_call("Let me check.")];
+        let (result, streamed) = run_with_tool(schema_prompt(), responses, 5, None).await;
+        assert_eq!(collect_text(&result.chunks), "");
+        assert_eq!(streamed, "");
+        assert_eq!(result.messages[1].content, "Let me check.");
+    }
+
+    #[tokio::test]
+    async fn ensure_answer_fails_when_cut_off_mid_call() {
+        let responses = vec![cut_off_call("Let me check.")];
+        let (result, _) = run_with_tool(schema_prompt(), responses, 5, None).await;
+        assert_eq!(
+            result.ensure_answer().err().map(|e| e.to_string()).as_deref(),
+            Some(
+                "config error: no answer matching the schema: the reply was cut off by \
+                 the token limit (raise max_tokens)"
+            )
+        );
+    }
+
+    /// A reply without tool calls that ends at the token limit.
+    fn text_at_the_token_limit(text: &str) -> Vec<Chunk> {
+        with_stop(text_response(text), StopReason::MaxTokens)
+    }
+
+    #[tokio::test]
+    async fn chain_with_schema_omits_cut_off_answer() {
+        let responses = vec![text_at_the_token_limit("{\"label\": \"A")];
+        let (result, streamed) = run_with_tool(schema_prompt(), responses, 5, None).await;
+        assert_eq!(collect_text(&result.chunks), "");
+        assert_eq!(streamed, "");
+        assert_eq!(result.messages[1].content, "{\"label\": \"A");
+    }
+
+    #[tokio::test]
+    async fn ensure_answer_fails_when_answer_is_cut_off() {
+        let responses = vec![text_at_the_token_limit("{\"label\": \"A")];
+        let (result, _) = run_with_tool(schema_prompt(), responses, 5, None).await;
+        assert_eq!(
+            result.ensure_answer().err().map(|e| e.to_string()).as_deref(),
+            Some(
+                "config error: no answer matching the schema: the reply was cut off by \
+                 the token limit (raise max_tokens)"
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn complete_answer_at_the_token_limit_passes() {
+        let responses = vec![text_at_the_token_limit("{\"label\": \"A\"}")];
+        let (result, streamed) = run_with_tool(schema_prompt(), responses, 5, None).await;
+        assert!(result.ensure_answer().is_ok());
+        assert_eq!(collect_text(&result.chunks), "{\"label\": \"A\"}");
+        assert_eq!(streamed, "{\"label\": \"A\"}");
+    }
+
+    #[tokio::test]
+    async fn ensure_answer_fails_when_the_limit_leaves_no_text() {
+        // Thinking can use up the whole limit.
+        let responses = vec![with_stop(vec![Chunk::Done], StopReason::MaxTokens)];
+        let (result, _) = run_with_tool(schema_prompt(), responses, 5, None).await;
+        assert_eq!(
+            result.ensure_answer().err().map(|e| e.to_string()).as_deref(),
+            Some(
+                "config error: no answer matching the schema: the reply was cut off by \
+                 the token limit (raise max_tokens)"
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn chain_with_schema_omits_blank_answer() {
+        let responses = vec![text_then_tool_call("Let me check."), text_response(" \n")];
+        let (result, streamed) = run_with_tool(schema_prompt(), responses, 5, None).await;
+        assert_eq!(collect_text(&result.chunks), "");
+        assert_eq!(streamed, "");
+        assert_eq!(result.messages.last().unwrap().content, " \n");
+    }
+
+    #[tokio::test]
+    async fn ensure_answer_fails_when_the_answer_is_blank() {
+        let responses = vec![text_then_tool_call("Let me check."), text_response(" \n")];
+        let (result, _) = run_with_tool(schema_prompt(), responses, 5, None).await;
+        assert_eq!(
+            result.ensure_answer().err().map(|e| e.to_string()).as_deref(),
+            Some(
+                "config error: no answer matching the schema: the model returned an empty reply"
+            )
+        );
+    }
+
+    const WRAPPED_JSON: &str = "Here you go: {\"label\": \"A\"}";
+
+    #[tokio::test]
+    async fn chain_with_schema_omits_an_answer_that_is_not_json() {
+        let responses = vec![text_then_tool_call("Let me check."), text_response(WRAPPED_JSON)];
+        let (result, streamed) = run_with_tool(schema_prompt(), responses, 5, None).await;
+        assert_eq!(collect_text(&result.chunks), "");
+        assert_eq!(streamed, "");
+        assert_eq!(result.messages.last().unwrap().content, WRAPPED_JSON);
+    }
+
+    #[tokio::test]
+    async fn ensure_answer_fails_when_the_answer_is_not_json() {
+        let responses = vec![text_then_tool_call("Let me check."), text_response(WRAPPED_JSON)];
+        let (result, _) = run_with_tool(schema_prompt(), responses, 5, None).await;
+        assert_eq!(
+            result.ensure_answer().err().map(|e| e.to_string()).as_deref(),
+            Some("config error: no answer matching the schema: the reply is not valid JSON")
+        );
+    }
+
+    #[tokio::test]
+    async fn reply_text_returns_a_failed_answer() {
+        let responses = vec![text_then_tool_call("Let me check."), text_response(WRAPPED_JSON)];
+        let (result, _) = run_with_tool(schema_prompt(), responses, 5, None).await;
+        assert_eq!(result.reply_text(), WRAPPED_JSON);
+    }
+
+    #[tokio::test]
+    async fn reply_text_is_the_output_when_there_is_an_answer() {
+        let responses = vec![text_then_tool_call("Let me check. "), text_response("{}")];
+        let (result, _) = run_with_tool(schema_prompt(), responses.clone(), 5, None).await;
+        assert_eq!(result.reply_text(), "{}");
+        let (result, _) = run_with_tool(Prompt::new("Go"), responses, 5, None).await;
+        assert_eq!(result.reply_text(), "Let me check. {}");
+    }
+
+    #[tokio::test]
+    async fn reply_text_ignores_the_prompt_history() {
+        let prompt = schema_prompt()
+            .with_messages(vec![Message::assistant("Old answer."), Message::user("Go")]);
+        let (result, _) = run_with_tool(prompt, vec![], 0, None).await;
+        assert!(result.missing_answer.is_some());
+        assert_eq!(result.reply_text(), "");
+    }
+
+    #[tokio::test]
+    async fn cut_off_call_without_schema_keeps_its_text() {
+        let responses = vec![cut_off_call("Let me check.")];
+        let (result, streamed) = run_with_tool(Prompt::new("Go"), responses, 5, None).await;
+        assert!(result.ensure_answer().is_ok());
+        assert_eq!(collect_text(&result.chunks), "Let me check.");
+        assert_eq!(streamed, "Let me check.");
+    }
+
+    #[tokio::test]
+    async fn ensure_answer_passes_after_refusal() {
+        let refusal = with_stop(text_then_tool_call("I can't."), StopReason::Refusal);
+        let (result, _) = run_with_tool(schema_prompt(), vec![refusal], 1, None).await;
+        assert!(result.ensure_answer().is_ok());
+        assert_eq!(collect_text(&result.chunks), "I can't.");
+    }
+
+    #[tokio::test]
+    async fn ensure_answer_passes_after_blank_refusal() {
+        let refusal = with_stop(vec![Chunk::Done], StopReason::Refusal);
+        let responses = vec![text_then_tool_call("Let me check."), refusal];
+        let (result, _) = run_with_tool(schema_prompt(), responses, 5, None).await;
+        assert!(result.ensure_answer().is_ok());
+    }
+
+    #[tokio::test]
+    async fn blank_reply_without_schema_passes() {
+        let responses = vec![text_then_tool_call("Let me check."), text_response(" \n")];
+        let (result, streamed) = run_with_tool(Prompt::new("Go"), responses, 5, None).await;
+        assert!(result.ensure_answer().is_ok());
+        assert_eq!(streamed, "Let me check. \n");
+    }
+
+    #[tokio::test]
+    async fn chain_without_schema_streams_text_from_every_iteration() {
+        let responses = vec![text_then_tool_call("Let me check. "), text_response("Done.")];
+        let (result, streamed) = run_with_tool(Prompt::new("Go"), responses, 5, None).await;
+        assert_eq!(collect_text(&result.chunks), "Let me check. Done.");
+        assert_eq!(streamed, "Let me check. Done.");
     }
 }

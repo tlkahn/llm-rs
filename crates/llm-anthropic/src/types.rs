@@ -16,7 +16,20 @@ pub struct MessagesRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tools: Option<Vec<AnthropicTool>>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub tool_choice: Option<serde_json::Value>,
+    pub output_config: Option<OutputConfig>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct OutputConfig {
+    pub format: OutputFormat,
+}
+
+/// Structured output: the reply's text is JSON that matches `schema`.
+#[derive(Debug, Serialize)]
+pub struct OutputFormat {
+    #[serde(rename = "type")]
+    pub format_type: String,
+    pub schema: serde_json::Value,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -272,7 +285,7 @@ mod tests {
             stream: None,
             temperature: None,
             tools: None,
-            tool_choice: None,
+            output_config: None,
         };
         let json = serde_json::to_value(&req).unwrap();
         assert_eq!(json["model"], "claude-sonnet-4-6");
@@ -299,7 +312,7 @@ mod tests {
             stream: Some(true),
             temperature: Some(0.7),
             tools: None,
-            tool_choice: None,
+            output_config: None,
         };
         let json = serde_json::to_value(&req).unwrap();
         assert_eq!(json["system"], "Be brief.");
@@ -318,7 +331,7 @@ mod tests {
             stream: None,
             temperature: None,
             tools: None,
-            tool_choice: None,
+            output_config: None,
         };
         let json = serde_json::to_value(&req).unwrap();
         assert!(json.get("max_tokens").is_some());
@@ -477,7 +490,7 @@ mod tests {
                     "required": ["location"]
                 }),
             }]),
-            tool_choice: None,
+            output_config: None,
         };
         let json = serde_json::to_value(&req).unwrap();
         assert_eq!(json["tools"][0]["name"], "get_weather");

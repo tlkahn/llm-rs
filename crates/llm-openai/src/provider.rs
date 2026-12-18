@@ -8,8 +8,8 @@ use reqwest::Client;
 use crate::messages::build_messages;
 use crate::sse::SseParser;
 use crate::types::{
-    ChatRequest, ChatResponse, ChatTool, ChatToolFunction, ErrorResponse, JsonSchemaFormat,
-    ResponseFormat, StreamOptions,
+    ChatRequest, ChatResponse, ChatTool, ChatToolFunction, DeltaToolCall, ErrorResponse,
+    JsonSchemaFormat, ResponseFormat, StreamOptions,
 };
 
 /// Listed models that cannot use tools over Chat Completions.
@@ -22,13 +22,115 @@ fn uses_max_completion_tokens(model: &str) -> bool {
     model.starts_with("gpt-6")
 }
 
-fn map_finish_reason(reason: &str) -> StopReason {
-    match reason {
+/// `None` for a blank reason: some servers send "" instead of `null` while the
+/// reply is still running.
+fn map_finish_reason(reason: &str) -> Option<StopReason> {
+    if reason.trim().is_empty() {
+        return None;
+    }
+    Some(match reason {
         "stop" => StopReason::EndTurn,
         "tool_calls" => StopReason::ToolUse,
         "length" => StopReason::MaxTokens,
         "content_filter" => StopReason::Refusal,
         other => StopReason::Other(other.to_string()),
+    })
+}
+
+/// Tool calls of a streamed reply, in the order they started.
+///
+/// The API may interleave the arguments of several calls and tells them apart
+/// by index. `Chunk::ToolCallDelta` has no index and belongs to the latest
+/// start, so calls are passed on whole, once the reply is complete.
+#[derive(Default)]
+struct PendingCalls(Vec<PendingCall>);
+
+struct PendingCall {
+    index: u32,
+    id: Option<String>,
+    /// Missing until a delta brings it: some servers send the ID first.
+    name: Option<String>,
+    arguments: String,
+}
+
+/// Some servers send an empty ID or name instead of leaving it out.
+fn non_blank(value: Option<&str>) -> Option<&str> {
+    value.filter(|value| !value.trim().is_empty())
+}
+
+impl PendingCalls {
+    fn add(&mut self, delta: &DeltaToolCall) {
+        let function = delta.function.as_ref();
+        let name = non_blank(function.and_then(|f| f.name.as_deref()));
+        let call = self.find_or_start(delta.index, delta.id.as_deref(), name);
+        if let Some(id) = non_blank(delta.id.as_deref()) {
+            call.id = Some(id.to_string());
+        }
+        if let Some(name) = name {
+            call.name = Some(name.to_string());
+        }
+        if let Some(arguments) = function.and_then(|f| f.arguments.as_deref()) {
+            call.arguments.push_str(arguments);
+        }
+    }
+
+    /// Find the call that a delta belongs to, or start a new one.
+    ///
+    /// The index is not enough, because some servers send index 0 for every
+    /// call. A delta belongs to the call with its index and ID, if their names
+    /// do not differ: some servers repeat both with every fragment. Otherwise
+    /// it belongs to the latest call with its index, unless both have an ID or
+    /// both have a name.
+    fn find_or_start(
+        &mut self,
+        index: u32,
+        id: Option<&str>,
+        name: Option<&str>,
+    ) -> &mut PendingCall {
+        let known_id = non_blank(id);
+        let same_id = self.0.iter().rposition(|call| {
+            call.index == index
+                && known_id.is_some()
+                && call.id.as_deref() == known_id
+                && (name.is_none() || call.name.is_none() || call.name.as_deref() == name)
+        });
+        let latest = || {
+            let position = self.0.iter().rposition(|call| call.index == index)?;
+            let call = &self.0[position];
+            let both_have_id = known_id.is_some() && non_blank(call.id.as_deref()).is_some();
+            let both_have_name = name.is_some() && call.name.is_some();
+            (!both_have_id && !both_have_name).then_some(position)
+        };
+        let position = same_id.or_else(latest).unwrap_or_else(|| {
+            self.0.push(PendingCall {
+                index,
+                id: id.map(String::from),
+                name: None,
+                arguments: String::new(),
+            });
+            self.0.len() - 1
+        });
+        &mut self.0[position]
+    }
+
+    /// The chunks of all calls. Arguments of a call that never got a name are
+    /// an error: dropping them could run another tool with none.
+    fn into_chunks(self) -> Result<Vec<Chunk>> {
+        let mut chunks = Vec::new();
+        for call in self.0 {
+            if let Some(name) = call.name {
+                chunks.push(Chunk::ToolCallStart { name, id: call.id });
+            } else if !call.arguments.is_empty() {
+                return Err(LlmError::Provider(format!(
+                    "received arguments for an unknown tool call (index {})",
+                    call.index
+                )));
+            }
+            if !call.arguments.is_empty() {
+                chunks.push(Chunk::ToolCallDelta { content: call.arguments });
+            }
+        }
+        Ok(chunks)
     }
 }
 
@@ -100,6 +202,7 @@ impl Provider for OpenAiProvider {
     }
 
     fn validate(&self, model: &str, prompt: &Prompt) -> Result<()> {
+        llm_core::max_tokens_option(&prompt.options)?;
         if !prompt.tools.is_empty() && TOOLLESS_MODELS.contains(&model) {
             return Err(LlmError::Model(format!(
                 "{model} does not support tools over Chat Completions. \
@@ -179,7 +282,7 @@ impl Provider for OpenAiProvider {
             },
         });
 
-        let max_tokens = prompt.options.get("max_tokens").and_then(|v| v.as_u64());
+        let max_tokens = llm_core::max_tokens_option(&prompt.options)?;
         let mut request = ChatRequest {
             model: model.to_string(),
             messages,
@@ -237,7 +340,10 @@ impl Provider for OpenAiProvider {
             let parse_future = async move {
                 let mut parser = SseParser::new();
                 let mut stop_reason = None;
+                // Cleared by later content, which the stop reason cannot cover.
+                let mut finished = false;
                 let mut refused = false;
+                let mut calls = PendingCalls::default();
                 let mut byte_stream = std::pin::pin!(byte_stream);
                 while let Some(result) = byte_stream.next().await {
                     match result {
@@ -246,8 +352,14 @@ impl Provider for OpenAiProvider {
                             while let Some(event) = parser.next_event() {
                                 // Map StreamChunk → Chunk(s)
                                 for choice in &event.choices {
-                                    if let Some(reason) = &choice.finish_reason {
-                                        stop_reason = Some(map_finish_reason(reason));
+                                    if choice.delta.has_content() {
+                                        finished = false;
+                                    }
+                                    if let Some(reason) =
+                                        choice.finish_reason.as_deref().and_then(map_finish_reason)
+                                    {
+                                        stop_reason = Some(reason);
+                                        finished = true;
                                     }
                                     if let Some(content) = &choice.delta.content
                                         && !content.is_empty()
@@ -264,26 +376,8 @@ impl Provider for OpenAiProvider {
                                     }
                                     // Handle tool call deltas
                                     if let Some(tool_calls) = &choice.delta.tool_calls {
-                                        for tc in tool_calls {
-                                            if let Some(func) = &tc.function {
-                                                if let Some(name) = &func.name {
-                                                    let _ = tx
-                                                        .send(Ok(Chunk::ToolCallStart {
-                                                            name: name.clone(),
-                                                            id: tc.id.clone(),
-                                                        }))
-                                                        .await;
-                                                }
-                                                if let Some(args) = &func.arguments
-                                                    && !args.is_empty()
-                                                {
-                                                    let _ = tx
-                                                        .send(Ok(Chunk::ToolCallDelta {
-                                                            content: args.clone(),
-                                                        }))
-                                                        .await;
-                                                }
-                                            }
+                                        for delta in tool_calls {
+                                            calls.add(delta);
                                         }
                                     }
                                 }
@@ -303,9 +397,28 @@ impl Provider for OpenAiProvider {
                         }
                         Err(e) => {
                             let _ = tx.send(Err(LlmError::Provider(e.to_string()))).await;
-                            break;
+                            return;
                         }
                     }
+                }
+                // A finish reason after all content is enough: some servers leave
+                // out `[DONE]`.
+                if !finished && !parser.is_done() {
+                    let error = LlmError::Provider(
+                        "the stream ended before the reply was complete".into(),
+                    );
+                    let _ = tx.send(Err(error)).await;
+                    return;
+                }
+                let calls = match calls.into_chunks() {
+                    Ok(chunks) => chunks,
+                    Err(e) => {
+                        let _ = tx.send(Err(e)).await;
+                        return;
+                    }
+                };
+                for chunk in calls {
+                    let _ = tx.send(Ok(chunk)).await;
                 }
                 // A refusal still finishes with "stop", so it takes precedence.
                 if refused {
@@ -338,7 +451,7 @@ impl Provider for OpenAiProvider {
                 .choices
                 .first()
                 .and_then(|c| c.finish_reason.as_deref())
-                .map(map_finish_reason);
+                .and_then(map_finish_reason);
 
             if let Some(choice) = resp.choices.first()
                 && let Some(msg) = &choice.message
@@ -1224,6 +1337,20 @@ data: [DONE]\n\n";
     }
 
     #[tokio::test]
+    async fn whole_float_max_tokens_is_sent() {
+        let prompt = Prompt::new("Hi").with_option("max_tokens", serde_json::json!(50.0));
+        assert_eq!(sent_body("gpt-6-luna", &prompt).await["max_completion_tokens"], 50);
+        assert_eq!(sent_body("qwen3-coder", &prompt).await["max_tokens"], 50);
+    }
+
+    #[test]
+    fn validate_rejects_invalid_max_tokens() {
+        let prompt = Prompt::new("Hi").with_option("max_tokens", serde_json::json!("lots"));
+        let result = make_provider("http://unused").validate("gpt-6-luna", &prompt);
+        assert!(matches!(result, Err(LlmError::Model(_))), "{result:?}");
+    }
+
+    #[tokio::test]
     async fn non_gpt6_models_keep_max_tokens() {
         let prompt = Prompt::new("Hi").with_option("max_tokens", serde_json::json!(50));
         for model in ["gpt-4o-mini", "qwen3-coder"] {
@@ -1316,26 +1443,504 @@ data: [DONE]\n\n";
         assert_eq!(collect_stop_reason(&chunks), Some(StopReason::MaxTokens));
     }
 
-    /// A server that streams one event per `(delta, finish_reason)` pair.
-    async fn delta_server(deltas: &[(serde_json::Value, Option<&str>)]) -> MockServer {
-        let mut sse = String::new();
-        for (delta, finish_reason) in deltas {
-            let data = serde_json::json!({
-                "id": "1",
-                "model": "gpt-6-luna",
-                "choices": [{"index": 0, "delta": delta, "finish_reason": finish_reason}]
-            });
-            sse.push_str(&format!("data: {data}\n\n"));
-        }
-        sse.push_str("data: [DONE]\n\n");
+    /// An SSE body with one event per `(delta, finish_reason)` pair.
+    fn sse_body(deltas: &[(serde_json::Value, Option<&str>)]) -> String {
+        deltas
+            .iter()
+            .map(|(delta, finish_reason)| {
+                let data = serde_json::json!({
+                    "id": "1",
+                    "model": "gpt-6-luna",
+                    "choices": [{"index": 0, "delta": delta, "finish_reason": finish_reason}]
+                });
+                format!("data: {data}\n\n")
+            })
+            .collect()
+    }
 
+    async fn body_server(body: String) -> MockServer {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
             .and(path("/v1/chat/completions"))
-            .respond_with(ResponseTemplate::new(200).set_body_string(sse))
+            .respond_with(ResponseTemplate::new(200).set_body_string(body))
             .mount(&server)
             .await;
         server
+    }
+
+    /// A server that streams `deltas`, then `[DONE]`.
+    async fn delta_server(deltas: &[(serde_json::Value, Option<&str>)]) -> MockServer {
+        body_server(sse_body(deltas) + "data: [DONE]\n\n").await
+    }
+
+    /// Stream one reply and return every item, errors included.
+    async fn stream_items(url: &str) -> Vec<llm_core::Result<Chunk>> {
+        make_provider(url)
+            .execute("gpt-6-luna", &Prompt::new("Hi"), Some("sk-test"), true)
+            .await
+            .unwrap()
+            .collect()
+            .await
+    }
+
+    #[tokio::test]
+    async fn stream_ending_early_is_an_error() {
+        let call = serde_json::json!({"tool_calls": [{
+            "index": 0, "id": "call_1", "type": "function",
+            "function": {"name": "get_weather", "arguments": ""}
+        }]});
+        let server = body_server(sse_body(&[(call, None)])).await;
+        let items = stream_items(&server.uri()).await;
+        assert_eq!(items.len(), 1, "{items:?}");
+        assert_eq!(
+            items[0].as_ref().unwrap_err().to_string(),
+            "provider error: the stream ended before the reply was complete"
+        );
+    }
+
+    #[tokio::test]
+    async fn blank_finish_reason_does_not_complete_the_stream() {
+        // Some servers send "" instead of null while the reply is running.
+        let (call, _) = call_start(0, "call_1", "get_weather");
+        let server = body_server(sse_body(&[(call, Some(""))])).await;
+        let items = stream_items(&server.uri()).await;
+        assert_eq!(items.len(), 1, "{items:?}");
+        assert_eq!(
+            items[0].as_ref().unwrap_err().to_string(),
+            "provider error: the stream ended before the reply was complete"
+        );
+    }
+
+    /// Stream `deltas` without `[DONE]` and expect the reply to be incomplete.
+    async fn assert_incomplete(deltas: &[(serde_json::Value, Option<&str>)]) {
+        let server = body_server(sse_body(deltas)).await;
+        let items = stream_items(&server.uri()).await;
+        assert_eq!(
+            items.last().unwrap().as_ref().err().map(|e| e.to_string()).as_deref(),
+            Some("provider error: the stream ended before the reply was complete"),
+            "{items:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn tool_call_after_finish_reason_needs_a_new_end() {
+        // Seen with LiteLLM.
+        assert_incomplete(&[
+            (serde_json::json!({}), Some("tool_calls")),
+            call_start(0, "call_1", "first"),
+        ])
+        .await;
+    }
+
+    #[tokio::test]
+    async fn text_after_finish_reason_needs_a_new_end() {
+        for field in ["content", "refusal"] {
+            assert_incomplete(&[
+                (serde_json::json!({}), Some("stop")),
+                (serde_json::json!({field: "Half an ans"}), None),
+            ])
+            .await;
+        }
+    }
+
+    #[tokio::test]
+    async fn early_length_reason_still_counts() {
+        // `chain()` drops the cut-off call only if it sees this reason.
+        let server = delta_server(&[
+            (serde_json::json!({}), Some("length")),
+            call_start(0, "call_1", "first"),
+        ])
+        .await;
+        let chunks = run(&server, "gpt-6-luna", &Prompt::new("Hi"), true).await;
+        assert_eq!(collect_stop_reason(&chunks), Some(StopReason::MaxTokens));
+    }
+
+    #[tokio::test]
+    async fn trailing_usage_keeps_the_stream_complete() {
+        let empty = serde_json::json!({"content": "", "refusal": null, "tool_calls": []});
+        let usage = serde_json::json!({"id": "1", "model": "gpt-6-luna", "choices": [],
+            "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}});
+        let body = sse_body(&[
+            (serde_json::json!({"content": "ok"}), None),
+            (serde_json::json!({}), Some("stop")),
+            (empty, None),
+        ]) + &format!("data: {usage}\n\n");
+        let server = body_server(body).await;
+        let chunks = run(&server, "gpt-6-luna", &Prompt::new("Hi"), true).await;
+        assert_eq!(chunks.last(), Some(&Chunk::Done));
+    }
+
+    #[tokio::test]
+    async fn finish_reason_with_the_last_content_is_complete() {
+        let deltas = [(serde_json::json!({"content": "ok"}), Some("stop"))];
+        let server = body_server(sse_body(&deltas)).await;
+        let chunks = run(&server, "gpt-6-luna", &Prompt::new("Hi"), true).await;
+        assert_eq!(chunks.last(), Some(&Chunk::Done));
+    }
+
+    #[tokio::test]
+    async fn blank_finish_reason_keeps_the_real_one() {
+        let server = delta_server(&[
+            (serde_json::json!({"content": "cut"}), None),
+            (serde_json::json!({}), Some("length")),
+            (serde_json::json!({}), Some("")),
+        ])
+        .await;
+        let chunks = run(&server, "gpt-6-luna", &Prompt::new("Hi"), true).await;
+        assert_eq!(collect_stop_reason(&chunks), Some(StopReason::MaxTokens));
+    }
+
+    #[tokio::test]
+    async fn blank_finish_reason_is_not_reported() {
+        let message = serde_json::json!({"role": "assistant", "content": "ok"});
+        let server = message_server(message.clone(), "").await;
+        let whole = run(&server, "gpt-6-luna", &Prompt::new("Hi"), false).await;
+        let server = delta_server(&[(message, Some(""))]).await;
+        let streamed = run(&server, "gpt-6-luna", &Prompt::new("Hi"), true).await;
+        for chunks in [whole, streamed] {
+            assert_eq!(llm_core::collect_text(&chunks), "ok");
+            assert_eq!(collect_stop_reason(&chunks), None);
+            assert_eq!(chunks.last(), Some(&Chunk::Done));
+        }
+    }
+
+    /// A delta with a call's ID and name as well as arguments.
+    fn call_header(
+        index: u32,
+        id: &str,
+        name: &str,
+        arguments: &str,
+    ) -> (serde_json::Value, Option<&'static str>) {
+        let delta = serde_json::json!({"tool_calls": [{
+            "index": index, "id": id, "type": "function",
+            "function": {"name": name, "arguments": arguments}
+        }]});
+        (delta, None)
+    }
+
+    /// The first delta of a call to `name`.
+    fn call_start(index: u32, id: &str, name: &str) -> (serde_json::Value, Option<&'static str>) {
+        call_header(index, id, name, "")
+    }
+
+    /// A delta that only carries arguments.
+    fn call_args(index: u32, arguments: &str) -> (serde_json::Value, Option<&'static str>) {
+        let delta = serde_json::json!({"tool_calls": [{
+            "index": index, "function": {"arguments": arguments}
+        }]});
+        (delta, None)
+    }
+
+    /// Stream `deltas`, then a "tool_calls" finish, and return the tool calls.
+    async fn streamed_calls(deltas: &[(serde_json::Value, Option<&str>)]) -> Vec<llm_core::ToolCall> {
+        let mut deltas = deltas.to_vec();
+        deltas.push((serde_json::json!({}), Some("tool_calls")));
+        let server = delta_server(&deltas).await;
+        let chunks = run(&server, "gpt-6-luna", &Prompt::new("Hi"), true).await;
+        llm_core::collect_tool_calls(&chunks)
+    }
+
+    fn tool_call(id: &str, name: &str, arguments: serde_json::Value) -> llm_core::ToolCall {
+        llm_core::ToolCall {
+            name: name.into(),
+            arguments,
+            tool_call_id: Some(id.into()),
+        }
+    }
+
+    #[tokio::test]
+    async fn named_calls_sharing_an_index_stay_separate() {
+        // Some compatible servers send index 0 for every call.
+        let calls = streamed_calls(&[
+            call_start(0, "call_1", "first"),
+            call_args(0, r#"{"label":"A"}"#),
+            call_start(0, "call_2", "second"),
+            call_args(0, r#"{"label":"B"}"#),
+        ])
+        .await;
+        assert_eq!(
+            calls,
+            vec![
+                tool_call("call_1", "first", serde_json::json!({"label": "A"})),
+                tool_call("call_2", "second", serde_json::json!({"label": "B"})),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn interleaved_calls_keep_their_arguments() {
+        let calls = streamed_calls(&[
+            call_start(0, "call_1", "first"),
+            call_start(1, "call_2", "second"),
+            call_args(0, r#"{"label":"#),
+            call_args(1, r#"{"label":"#),
+            call_args(0, r#""A"}"#),
+            call_args(1, r#""B"}"#),
+        ])
+        .await;
+        assert_eq!(
+            calls,
+            vec![
+                tool_call("call_1", "first", serde_json::json!({"label": "A"})),
+                tool_call("call_2", "second", serde_json::json!({"label": "B"})),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn repeated_id_and_name_continue_the_call() {
+        // Some compatible servers send the header with every fragment.
+        let calls = streamed_calls(&[
+            call_header(0, "call_1", "first", r#"{"label":"#),
+            call_header(0, "call_1", "first", r#""A"}"#),
+        ])
+        .await;
+        assert_eq!(
+            calls,
+            vec![tool_call("call_1", "first", serde_json::json!({"label": "A"}))]
+        );
+    }
+
+    #[tokio::test]
+    async fn repeated_headers_sharing_an_index_stay_separate() {
+        let calls = streamed_calls(&[
+            call_header(0, "call_1", "first", r#"{"label":"#),
+            call_header(0, "call_2", "second", r#"{"label":"B"}"#),
+            call_header(0, "call_1", "first", r#""A"}"#),
+        ])
+        .await;
+        assert_eq!(
+            calls,
+            vec![
+                tool_call("call_1", "first", serde_json::json!({"label": "A"})),
+                tool_call("call_2", "second", serde_json::json!({"label": "B"})),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn calls_to_one_tool_sharing_an_index_stay_separate() {
+        let calls = streamed_calls(&[
+            call_header(0, "call_1", "first", r#"{"label":"A"}"#),
+            call_header(0, "call_2", "first", r#"{"label":"B"}"#),
+        ])
+        .await;
+        assert_eq!(
+            calls,
+            vec![
+                tool_call("call_1", "first", serde_json::json!({"label": "A"})),
+                tool_call("call_2", "first", serde_json::json!({"label": "B"})),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn blank_name_continues_the_call() {
+        // Azure OpenAI sends an empty name on later chunks.
+        let calls = streamed_calls(&[
+            call_start(0, "call_1", "first"),
+            call_header(0, "", "", r#"{"label":"#),
+            call_header(0, "", "", r#""A"}"#),
+        ])
+        .await;
+        assert_eq!(
+            calls,
+            vec![tool_call("call_1", "first", serde_json::json!({"label": "A"}))]
+        );
+    }
+
+    #[tokio::test]
+    async fn arguments_with_an_id_go_to_that_call() {
+        let calls = streamed_calls(&[
+            call_start(0, "call_1", "first"),
+            call_start(0, "call_2", "second"),
+            call_header(0, "call_1", "", r#"{"label":"A"}"#),
+        ])
+        .await;
+        assert_eq!(
+            calls,
+            vec![
+                tool_call("call_1", "first", serde_json::json!({"label": "A"})),
+                tool_call("call_2", "second", serde_json::json!({})),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn arguments_with_an_unknown_id_are_an_error() {
+        let server = delta_server(&[
+            call_start(0, "call_1", "first"),
+            call_header(0, "call_2", "", r#"{"label":"A"}"#),
+            (serde_json::json!({}), Some("tool_calls")),
+        ])
+        .await;
+        let items = stream_items(&server.uri()).await;
+        assert_eq!(items.len(), 1, "{items:?}");
+        assert_eq!(
+            items[0].as_ref().unwrap_err().to_string(),
+            "provider error: received arguments for an unknown tool call (index 0)"
+        );
+    }
+
+    #[tokio::test]
+    async fn id_before_the_name_is_kept() {
+        // Seen with Azure OpenAI through LiteLLM.
+        let id_only = serde_json::json!({"tool_calls": [{
+            "index": 0, "id": "call_1", "type": "function"
+        }]});
+        let name_only = serde_json::json!({"tool_calls": [{
+            "index": 0, "function": {"name": "first", "arguments": r#"{"label":"A"}"#}
+        }]});
+        let calls = streamed_calls(&[(id_only, None), (name_only, None)]).await;
+        assert_eq!(
+            calls,
+            vec![tool_call("call_1", "first", serde_json::json!({"label": "A"}))]
+        );
+    }
+
+    #[tokio::test]
+    async fn arguments_before_the_name_are_kept() {
+        let name_only = serde_json::json!({"tool_calls": [{
+            "index": 0, "function": {"name": "first", "arguments": r#""A"}"#}
+        }]});
+        let calls = streamed_calls(&[
+            call_header(0, "call_1", "", r#"{"label":"#),
+            (name_only, None),
+        ])
+        .await;
+        assert_eq!(
+            calls,
+            vec![tool_call("call_1", "first", serde_json::json!({"label": "A"}))]
+        );
+    }
+
+    #[tokio::test]
+    async fn id_after_the_name_is_kept() {
+        let name_only = serde_json::json!({"tool_calls": [{
+            "index": 0, "function": {"name": "first", "arguments": ""}
+        }]});
+        let calls = streamed_calls(&[
+            (name_only, None),
+            call_header(0, "call_1", "", r#"{"label":"A"}"#),
+        ])
+        .await;
+        assert_eq!(
+            calls,
+            vec![tool_call("call_1", "first", serde_json::json!({"label": "A"}))]
+        );
+    }
+
+    #[tokio::test]
+    async fn split_headers_sharing_an_index_stay_separate() {
+        let id_only = |id: &str| {
+            let call = serde_json::json!({"index": 0, "id": id, "type": "function"});
+            (serde_json::json!({"tool_calls": [call]}), None)
+        };
+        let name_only = |arguments: &str| {
+            let function = serde_json::json!({"name": "first", "arguments": arguments});
+            let call = serde_json::json!({"index": 0, "function": function});
+            (serde_json::json!({"tool_calls": [call]}), None)
+        };
+        let calls = streamed_calls(&[
+            id_only("call_1"),
+            name_only(r#"{"label":"A"}"#),
+            id_only("call_2"),
+            name_only(r#"{"label":"B"}"#),
+        ])
+        .await;
+        assert_eq!(
+            calls,
+            vec![
+                tool_call("call_1", "first", serde_json::json!({"label": "A"})),
+                tool_call("call_2", "first", serde_json::json!({"label": "B"})),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn unnamed_call_without_arguments_is_ignored() {
+        // Some servers open with an empty tool call.
+        let calls = streamed_calls(&[
+            call_header(1, "", "", ""),
+            call_header(0, "call_1", "first", r#"{"label":"A"}"#),
+        ])
+        .await;
+        assert_eq!(
+            calls,
+            vec![tool_call("call_1", "first", serde_json::json!({"label": "A"}))]
+        );
+    }
+
+    #[tokio::test]
+    async fn blank_id_is_passed_on() {
+        // The tool result then carries the same blank ID instead of none.
+        let calls = streamed_calls(&[call_start(0, "", "first")]).await;
+        assert_eq!(calls, vec![tool_call("", "first", serde_json::json!({}))]);
+    }
+
+    #[tokio::test]
+    async fn arguments_for_an_unknown_index_are_an_error() {
+        let server = delta_server(&[
+            call_start(0, "call_1", "first"),
+            call_args(1, r#"{"label":"A"}"#),
+            (serde_json::json!({}), Some("tool_calls")),
+        ])
+        .await;
+        let items = stream_items(&server.uri()).await;
+        assert_eq!(items.len(), 1, "{items:?}");
+        assert_eq!(
+            items[0].as_ref().unwrap_err().to_string(),
+            "provider error: received arguments for an unknown tool call (index 1)"
+        );
+    }
+
+    #[tokio::test]
+    async fn finish_reason_without_done_is_complete() {
+        let deltas = [
+            (serde_json::json!({"content": "ok"}), None),
+            (serde_json::json!({}), Some("stop")),
+        ];
+        let server = body_server(sse_body(&deltas)).await;
+        let chunks = run(&server, "gpt-6-luna", &Prompt::new("Hi"), true).await;
+        assert_eq!(
+            chunks,
+            vec![
+                Chunk::Text("ok".into()),
+                Chunk::Stop(StopReason::EndTurn),
+                Chunk::Done,
+            ]
+        );
+    }
+
+    /// A server that promises more than `body`, then closes the connection.
+    /// Returns its URL.
+    fn dropping_server(body: String) -> String {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            // Read the whole request, or closing would reset the connection.
+            let mut request = Vec::new();
+            let mut buf = [0; 4096];
+            while !request.ends_with(b"}") {
+                let n = socket.read(&mut buf).unwrap();
+                assert!(n > 0, "the request ended early");
+                request.extend_from_slice(&buf[..n]);
+            }
+            let length = body.len() + 100;
+            write!(socket, "HTTP/1.1 200 OK\r\ncontent-length: {length}\r\n\r\n{body}").unwrap();
+        });
+        url
+    }
+
+    #[tokio::test]
+    async fn dropped_connection_gives_one_error() {
+        let url = dropping_server(sse_body(&[(serde_json::json!({"content": "Hel"}), None)]));
+        let items = stream_items(&url).await;
+        assert_eq!(items.len(), 2, "{items:?}");
+        assert!(matches!(&items[0], Ok(Chunk::Text(t)) if t == "Hel"), "{items:?}");
+        assert!(matches!(&items[1], Err(LlmError::Provider(_))), "{items:?}");
     }
 
     #[tokio::test]

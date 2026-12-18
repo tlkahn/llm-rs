@@ -3,7 +3,7 @@ use std::io::Write;
 use clap::{ArgAction, Args, Subcommand};
 use llm_core::{
     AgentConfig, ChainEvent, Chunk, Config, KeyStore, Paths, Prompt, Provider, Response,
-    RetryConfig, collect_text, collect_tool_calls, collect_usage, discover_agents, resolve_agent,
+    RetryConfig, collect_tool_calls, collect_usage, discover_agents, resolve_agent,
     resolve_key,
 };
 
@@ -449,7 +449,7 @@ async fn run_agent(args: &AgentRunArgs) -> llm_core::Result<()> {
 
     let agent_budget = agent_config.budget.as_ref().and_then(|b| b.max_tokens);
 
-    let result = llm_core::chain(
+    let outcome = llm_core::chain(
         provider,
         &model_id,
         prompt,
@@ -469,7 +469,8 @@ async fn run_agent(args: &AgentRunArgs) -> llm_core::Result<()> {
         agent_budget,
         parallel_config.clone(),
     )
-    .await?;
+    .await;
+    let (result, failure) = llm_core::ChainError::split(outcome)?;
 
     if result.budget_exhausted
         && let (Some(u), Some(b)) = (&result.total_usage, agent_budget)
@@ -479,7 +480,7 @@ async fn run_agent(args: &AgentRunArgs) -> llm_core::Result<()> {
 
     let duration_ms = start.elapsed().as_millis() as u64;
 
-    let response_text = collect_text(&result.chunks);
+    let response_text = result.reply_text();
     let usage_data = result.total_usage.or_else(|| collect_usage(&result.chunks));
     let tool_calls_data = collect_tool_calls(&result.chunks);
 
@@ -510,12 +511,17 @@ async fn run_agent(args: &AgentRunArgs) -> llm_core::Result<()> {
             duration_ms,
             datetime: chrono::Utc::now().to_rfc3339(),
         };
-        let store = llm_store::LogStore::open(&paths.logs_dir())?;
-        let cid = store.log_response(None, &model_id, &response)?;
-        Some(cid)
+        let logged = llm_store::LogStore::open(&paths.logs_dir())
+            .and_then(|store| store.log_response(None, &model_id, &response));
+        super::logged_id(logged, failure.as_ref())?
     } else {
         None
     };
+
+    // Returned after logging, because tools may have run.
+    if let Some(error) = failure {
+        return Err(error);
+    }
 
     // JSON output envelope
     if json_output {

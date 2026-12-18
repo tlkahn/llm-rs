@@ -14,7 +14,7 @@ use llm_core::retry::RetryConfig;
 use llm_core::stream::Chunk;
 use llm_core::types::{Message, Options, Prompt, Response, ToolCall, ToolResult, Usage};
 use llm_core::{
-    chain, multi_schema, parse_schema_dsl as core_parse_schema_dsl, ChainEvent, ChainResult,
+    chain, multi_schema, parse_schema_dsl as core_parse_schema_dsl, ChainError, ChainEvent, ChainResult,
     ParallelConfig, Provider,
 };
 use llm_openai::provider::OpenAiProvider;
@@ -189,7 +189,7 @@ impl LlmClient {
         let limit = chain_limit.unwrap_or(self.chain_limit);
         let cb_opt = on_event;
 
-        let result: llm_core::Result<ChainResult> = self.runtime.block_on(async {
+        let result: Result<ChainResult, ChainError> = self.runtime.block_on(async {
             let mut on_chunk = |_: &Chunk| {};
             let mut on_event_cb = |ev: &ChainEvent| {
                 if let Some(cb) = &cb_opt {
@@ -267,7 +267,7 @@ impl LlmClient {
         };
         let limit = agent_cfg.chain_limit;
 
-        let result: llm_core::Result<ChainResult> = self.runtime.block_on(async {
+        let result: Result<ChainResult, ChainError> = self.runtime.block_on(async {
             let mut on_chunk = |_: &Chunk| {};
             let retry = RetryProvider::new(self.provider.as_ref(), effective_retry);
             chain(
@@ -307,7 +307,7 @@ impl LlmClient {
         let limit = chain_limit.unwrap_or(self.chain_limit);
         let cb = callback;
 
-        let result: llm_core::Result<ChainResult> = self.runtime.block_on(async {
+        let result: Result<ChainResult, ChainError> = self.runtime.block_on(async {
             let mut on_chunk = |chunk: &Chunk| {
                 if let Chunk::Text(t) = chunk {
                     let v = serde_json::json!({"type": "text", "content": t});
@@ -360,7 +360,7 @@ impl LlmClient {
         if self.registry.has_any() {
             // Tool path: run chain on the runtime, forward text via channel.
             let tx_clone = tx.clone();
-            let result: llm_core::Result<ChainResult> = self.runtime.block_on(async {
+            let result: Result<ChainResult, ChainError> = self.runtime.block_on(async {
                 let mut on_chunk = move |chunk: &Chunk| {
                     if let Chunk::Text(t) = chunk {
                         let _ = tx_clone.send(Some(t.clone()));
@@ -383,7 +383,10 @@ impl LlmClient {
                 .await
             });
             let _ = tx.send(None);
-            result.map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))?;
+            result
+                .map_err(llm_core::LlmError::from)
+                .and_then(|r| r.ensure_answer())
+                .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))?;
         } else {
             // No-tool path: stream directly via spawned task.
             let stream_res = self.runtime.block_on(async {
@@ -544,7 +547,7 @@ impl LlmClient {
     ) -> PyResult<String> {
         let start = Instant::now();
         let options = prompt.options.clone();
-        let result: llm_core::Result<ChainResult> = self.runtime.block_on(async {
+        let result: Result<ChainResult, ChainError> = self.runtime.block_on(async {
             let mut on_chunk = |_: &Chunk| {};
             let retry = RetryProvider::new(self.provider.as_ref(), self.retry_config.clone());
             chain(
@@ -565,19 +568,24 @@ impl LlmClient {
         let chain_result =
             result.map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))?;
         let duration_ms = start.elapsed().as_millis() as u64;
+        let answer = chain_result.ensure_answer();
         let text = llm_core::collect_text(&chain_result.chunks);
+        // Differs from `text` if the answer failed.
+        let logged = [Chunk::Text(chain_result.reply_text())];
         let tool_calls = llm_core::collect_tool_calls(&chain_result.chunks);
         self.auto_log(
             user_text,
             system,
             &options,
-            &chain_result.chunks,
+            &logged,
             tool_calls,
             chain_result.tool_results,
             chain_result.total_usage,
             schema,
             duration_ms,
         )?;
+        // Checked after logging, because the tools did run.
+        answer.map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))?;
         Ok(text)
     }
 
@@ -597,7 +605,7 @@ impl LlmClient {
         }
 
         let start = Instant::now();
-        let result: llm_core::Result<ChainResult> = self.runtime.block_on(async {
+        let result: Result<ChainResult, ChainError> = self.runtime.block_on(async {
             let mut on_chunk = |_: &Chunk| {};
             let retry = RetryProvider::new(self.provider.as_ref(), self.retry_config.clone());
             chain(
@@ -637,7 +645,7 @@ impl LlmClient {
 
         let cb = callback;
         let start = Instant::now();
-        let result: llm_core::Result<ChainResult> = self.runtime.block_on(async {
+        let result: Result<ChainResult, ChainError> = self.runtime.block_on(async {
             let mut on_chunk = |chunk: &Chunk| {
                 if let Chunk::Text(t) = chunk {
                     let _ = cb.call1(py, (t.clone(),));

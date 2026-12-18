@@ -86,19 +86,20 @@ $ llm-provider-mistral --models
 
 ```json
 [
-  {"id": "mistral-large", "can_stream": true, "supports_tools": true, "supports_schema": false},
-  {"id": "mistral-small", "can_stream": true, "supports_tools": false, "supports_schema": false}
+  {"id": "mistral-large", "can_stream": true, "supports_tools": true, "supports_schema": false, "attachment_types": ["image/png"]},
+  {"id": "mistral-small", "can_stream": true, "supports_tools": false, "supports_schema": false, "attachment_types": []}
 ]
 ```
 
-Each object has:
+All fields are required. If one is missing, llm-rs prints a warning and skips the provider:
 
-| Field | Type | Required | Description |
-|-------|------|----------|-------------|
-| `id` | string | yes | Model identifier, used with `-m` on the command line |
-| `can_stream` | bool | no | Whether the model supports streaming (default: true) |
-| `supports_tools` | bool | no | Whether the model supports tool calling (default: false) |
-| `supports_schema` | bool | no | Whether the model supports structured output (default: false) |
+| Field | Type | Description |
+|-------|------|-------------|
+| `id` | string | Model identifier, used with `-m` on the command line |
+| `can_stream` | bool | Whether the model supports streaming |
+| `supports_tools` | bool | Whether the model supports tool calling |
+| `supports_schema` | bool | Whether the model supports structured output |
+| `attachment_types` | array of strings | MIME types of the attachments that the model accepts. Empty if none |
 
 ### `--needs-key`
 
@@ -122,50 +123,70 @@ If `needed` is false, the key resolution chain is skipped for this provider.
 
 ### Request format
 
-When a user prompts a model from this provider, llm-rs spawns the provider binary and writes a `ProviderRequest` JSON object to stdin:
-
-```bash
-echo '<request json>' | llm-provider-mistral --model mistral-large --stream
-```
-
-Command-line arguments:
-- `--model <id>` --- which model to use (from the `--models` list)
-- `--stream` --- request streaming output (omitted for non-streaming)
-
-Stdin JSON:
+When a user prompts a model from this provider, llm-rs runs the binary without arguments and writes one `ProviderRequest` JSON object to stdin:
 
 ```json
 {
-  "messages": [
-    {"role": "system", "content": "You are helpful."},
-    {"role": "user", "content": "Hello"},
-    {"role": "assistant", "content": "Hi there!"},
-    {"role": "user", "content": "What is 2+2?"}
-  ],
-  "tools": [{"name": "calc", "description": "...", "input_schema": {"type": "object"}}],
-  "schema": {"type": "object", "properties": {"answer": {"type": "string"}}},
-  "options": {"temperature": 0.7}
+  "model": "mistral-large",
+  "prompt": {
+    "text": "What is 2+2?",
+    "system": "You are helpful.",
+    "messages": [
+      {"role": "user", "content": "Hello"},
+      {"role": "assistant", "content": "Hi there!"},
+      {"role": "user", "content": "What is 2+2?"}
+    ],
+    "attachments": [],
+    "tools": [{"name": "calc", "description": "...", "input_schema": {"type": "object"}}],
+    "tool_calls": [],
+    "tool_results": [],
+    "schema": null,
+    "options": {"temperature": 0.7}
+  },
+  "key": "sk-...",
+  "stream": true
 }
 ```
 
-| Field | Type | Present when |
+| Field | Type | Description |
 |-------|------|-------------|
-| `messages` | array | Always. Conversation history as role/content pairs. |
-| `tools` | array | When `-T` tools are enabled. Tool definitions for the LLM. |
-| `schema` | object | When `--schema` structured output is requested. |
-| `options` | object | When `-o` options are set. Provider-specific key-value pairs. |
+| `model` | string | Which model to use (from the `--models` list) |
+| `prompt` | object | See below |
+| `key` | string or null | The API key, if one was resolved (via `keys.toml`, env var, or `--key`) |
+| `stream` | bool | Which response format to use. `false` with `--no-stream` or `--json` |
 
-If an API key was resolved (via `keys.toml`, env var, or `--key`), it is passed via the `LLM_PROVIDER_KEY` environment variable --- not in the JSON.
+Fields of `prompt`:
 
-### Streaming response (with `--stream`)
+| Field | Type | Description |
+|-------|------|-------------|
+| `text` | string | The current user prompt |
+| `system` | string or null | The system prompt. It is not part of `messages` |
+| `messages` | array | The conversation, including the current prompt. Empty for a single prompt without tools or history: use `text` then |
+| `tools` | array | Tool definitions, when `-T` tools are enabled |
+| `schema` | object or null | JSON Schema, when `--schema` is used |
+| `options` | object | Key-value pairs from `-o` and the config |
+
+A tool call and its result are two entries in `messages`:
+
+```json
+{"role": "assistant", "content": "", "tool_calls": [{"name": "calc", "arguments": {"expr": "2+2"}, "tool_call_id": "tc_1"}]}
+{"role": "tool", "content": "", "tool_results": [{"name": "calc", "output": "4", "tool_call_id": "tc_1", "error": null}]}
+```
+
+If the tool failed, `error` holds the message.
+
+### Streaming response (`"stream": true`)
 
 Stdout is JSONL --- one `ProtocolChunk` JSON object per line, streamed as chunks arrive:
 
 ```jsonl
-{"type":"text","content":"The answer"}
-{"type":"text","content":" is 4."}
-{"type":"tool_call","name":"calc","arguments":{"expr":"2+2"},"id":"tc_1"}
+{"type":"text","content":"Let me "}
+{"type":"text","content":"check."}
+{"type":"tool_call_start","name":"calc","id":"tc_1"}
+{"type":"tool_call_delta","content":"{\"expr\":"}
+{"type":"tool_call_delta","content":"\"2+2\"}"}
 {"type":"usage","input":15,"output":8}
+{"type":"stop","reason":"tool_use"}
 {"type":"done"}
 ```
 
@@ -174,40 +195,55 @@ Chunk types:
 | Type | Fields | Description |
 |------|--------|-------------|
 | `text` | `content` | A text chunk of the response |
-| `tool_call` | `name`, `arguments`, `id` | A complete tool call (arguments fully assembled) |
+| `tool_call_start` | `name`, `id` | Starts a tool call. `id` can be null |
+| `tool_call_delta` | `content` | A piece of the arguments, as JSON text. It belongs to the latest `tool_call_start` |
 | `usage` | `input`, `output` | Token usage counts |
+| `stop` | `reason` | Why the reply ended: `end_turn`, `tool_use`, `max_tokens`, `refusal`, or any other text. Optional |
 | `done` | (none) | Signals end of response |
 
-The `done` chunk must be the last line. llm-rs reads until it sees `done` or the process exits.
+The `done` chunk must be the last line. A line of another type is an error. So are arguments that come before any `tool_call_start`, or that are not valid JSON once joined. A call without any `tool_call_delta` gets `{}`.
 
-### Non-streaming response (without `--stream`)
+### Non-streaming response (`"stream": false`)
 
 Stdout is a single `ProviderResponse` JSON object:
 
 ```json
 {
-  "type": "response",
-  "content": "The answer is 4.",
+  "text": "The answer is 4.",
   "tool_calls": [],
-  "usage": {"input": 15, "output": 8}
+  "usage": {"input": 15, "output": 8},
+  "stop_reason": "end_turn"
 }
 ```
 
 | Field | Type | Description |
 |-------|------|-------------|
-| `content` | string | The full response text |
-| `tool_calls` | array | Tool calls (empty if none). Each: `{name, arguments, id}` |
-| `usage` | object or null | Token counts `{input, output}` |
+| `text` | string | The full response text. Required |
+| `tool_calls` | array | Tool calls. Each: `{name, arguments, tool_call_id}`, with `arguments` as a JSON object. Optional |
+| `usage` | object or null | Token counts `{input, output}`. Optional |
+| `stop_reason` | string or null | Same values as the `stop` chunk. Optional |
 
 ### Errors
 
-Exit code non-zero with a human-readable error message on stderr. llm-rs captures stderr and reports it as a provider error.
+Exit code non-zero with a human-readable error message on stderr. llm-rs captures stderr and reports it as a provider error. When streaming, only the end of a long stderr (the last 8 KiB) is reported, so print the cause of a failure last.
 
 ```
-$ echo '...' | llm-provider-mistral --model bad-model --stream
+$ echo '{"model":"bad-model",...}' | llm-provider-mistral
 (stderr) unknown model: bad-model
 (exit 1)
 ```
+
+### Background processes
+
+A provider that starts a background process must redirect that process's stdout and stderr, for example to `/dev/null`:
+
+```sh
+refresh-cache >/dev/null 2>&1 &
+```
+
+Otherwise the process inherits both and keeps them open after the provider exits. llm-rs waits for stdout to close in both modes, and for stderr as well when `stream` is `false`. It sets no time limit, so a background process that never ends makes llm-rs hang.
+
+When `stream` is `true`, llm-rs closes its end of stderr once the reply is done. A background process that still writes to the inherited stderr then gets a broken pipe, which can end it.
 
 ---
 
@@ -218,7 +254,7 @@ A minimal provider wrapping a hypothetical API:
 ```bash
 #!/bin/sh
 # File: llm-provider-echo
-# A toy provider that echoes the last user message (for testing)
+# A toy provider that echoes the prompt (for testing)
 
 case "$1" in
     --id)
@@ -226,7 +262,7 @@ case "$1" in
         exit 0
         ;;
     --models)
-        echo '[{"id":"echo-1","can_stream":true,"supports_tools":false,"supports_schema":false}]'
+        echo '[{"id":"echo-1","can_stream":true,"supports_tools":false,"supports_schema":false,"attachment_types":[]}]'
         exit 0
         ;;
     --needs-key)
@@ -235,32 +271,24 @@ case "$1" in
         ;;
 esac
 
-# Parse --model and --stream from args
-STREAM=false
-while [ $# -gt 0 ]; do
-    case "$1" in
-        --model) MODEL="$2"; shift 2 ;;
-        --stream) STREAM=true; shift ;;
-        *) shift ;;
-    esac
-done
+# Read the request from stdin and answer in the requested format
+exec python3 -c '
+import json, sys
 
-# Read request JSON from stdin
-REQUEST=$(cat)
-LAST_MSG=$(echo "$REQUEST" | python3 -c "
-import sys, json
-msgs = json.load(sys.stdin)['messages']
-user_msgs = [m for m in msgs if m['role'] == 'user']
-print(user_msgs[-1]['content'] if user_msgs else '(no message)')
-")
+request = json.load(sys.stdin)
+reply = "Echo: " + request["prompt"]["text"]
+usage = {"input": 1, "output": 1}
 
-if [ "$STREAM" = "true" ]; then
-    echo "{\"type\":\"text\",\"content\":\"Echo: $LAST_MSG\"}"
-    echo '{"type":"usage","input":1,"output":1}'
-    echo '{"type":"done"}'
-else
-    echo "{\"type\":\"response\",\"content\":\"Echo: $LAST_MSG\",\"tool_calls\":[],\"usage\":{\"input\":1,\"output\":1}}"
-fi
+if request["stream"]:
+    for chunk in (
+        {"type": "text", "content": reply},
+        {"type": "usage", **usage},
+        {"type": "done"},
+    ):
+        print(json.dumps(chunk), flush=True)
+else:
+    print(json.dumps({"text": reply, "usage": usage}))
+'
 ```
 
 Usage:

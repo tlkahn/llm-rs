@@ -149,6 +149,16 @@ pub struct Delta {
     pub tool_calls: Option<Vec<DeltaToolCall>>,
 }
 
+impl Delta {
+    /// Whether this adds to the reply. Some servers send empty fields.
+    pub fn has_content(&self) -> bool {
+        let has_text = |field: &Option<String>| field.as_ref().is_some_and(|t| !t.is_empty());
+        has_text(&self.content)
+            || has_text(&self.refusal)
+            || self.tool_calls.as_ref().is_some_and(|calls| !calls.is_empty())
+    }
+}
+
 // --- Tool calling types ---
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

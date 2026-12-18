@@ -265,7 +265,7 @@ pub async fn run(args: &PromptArgs) -> llm_core::Result<()> {
         max_concurrent: args.max_parallel_tools,
     };
 
-    let (chunks, chain_tool_results, chain_total_usage) = if !args.tool.is_empty() {
+    let (response_text, chunks, chain_tool_results, chain_total_usage, failure) = if !args.tool.is_empty() {
         // Tool chain mode — verbose > 0 implies tools-debug
         let debug = args.tools_debug || args.verbose > 0;
         let mut executor = CliToolExecutor::new(debug, args.tools_approve);
@@ -286,7 +286,7 @@ pub async fn run(args: &PromptArgs) -> llm_core::Result<()> {
             None
         };
 
-        let result = llm_core::chain(
+        let outcome = llm_core::chain(
             provider,
             &model_id,
             prompt,
@@ -306,8 +306,9 @@ pub async fn run(args: &PromptArgs) -> llm_core::Result<()> {
             None,
             parallel_config.clone(),
         )
-        .await?;
-        (result.chunks, result.tool_results, result.total_usage)
+        .await;
+        let (result, failure) = llm_core::ChainError::split(outcome)?;
+        (result.reply_text(), result.chunks, result.tool_results, result.total_usage, failure)
     } else {
         // Normal mode (no tools)
         let response_stream =
@@ -330,12 +331,11 @@ pub async fn run(args: &PromptArgs) -> llm_core::Result<()> {
             chunks.push(chunk);
         }
         let usage_data = collect_usage(&chunks);
-        (chunks, Vec::new(), usage_data)
+        (collect_text(&chunks), chunks, Vec::new(), usage_data, None)
     };
 
     let duration_ms = start.elapsed().as_millis() as u64;
 
-    let response_text = collect_text(&chunks);
     let tool_calls_data = collect_tool_calls(&chunks);
 
     // Show usage on stderr if requested (total_usage for chain, last usage for non-chain)
@@ -366,12 +366,17 @@ pub async fn run(args: &PromptArgs) -> llm_core::Result<()> {
             duration_ms,
             datetime: chrono::Utc::now().to_rfc3339(),
         };
-        let store = llm_store::LogStore::open(&paths.logs_dir())?;
-        let cid = store.log_response(conversation_id.as_deref(), &model_id, &response)?;
-        Some(cid)
+        let logged = llm_store::LogStore::open(&paths.logs_dir())
+            .and_then(|store| store.log_response(conversation_id.as_deref(), &model_id, &response));
+        super::logged_id(logged, failure.as_ref())?
     } else {
         conversation_id
     };
+
+    // Returned after logging, because tools may have run.
+    if let Some(error) = failure {
+        return Err(error);
+    }
 
     // JSON output envelope
     if json_output {
