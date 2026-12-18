@@ -1828,41 +1828,41 @@ async fn malformed_tool_arguments_do_not_run_the_tool() {
     ));
 }
 
-#[tokio::test]
-async fn interleaved_openai_tool_calls_keep_their_arguments() {
+/// One event of a streamed OpenAI reply.
+fn openai_event(delta: serde_json::Value, finish_reason: Option<&str>) -> String {
+    let data = serde_json::json!({"id": "1", "model": "gpt-4o-mini", "choices": [
+        {"index": 0, "delta": delta, "finish_reason": finish_reason}
+    ]});
+    format!("data: {data}\n\n")
+}
+
+/// A complete OpenAI reply with one event per entry of `calls`.
+fn openai_tool_call_stream(calls: &[serde_json::Value]) -> String {
+    let mut reply: String = calls
+        .iter()
+        .map(|call| openai_event(serde_json::json!({"tool_calls": [call]}), None))
+        .collect();
+    reply += &openai_event(serde_json::json!({}), Some("tool_calls"));
+    reply + "data: [DONE]\n\n"
+}
+
+/// The header of a streamed call to the `record` tool.
+fn openai_record_call(index: u32, id: &str, arguments: &str) -> serde_json::Value {
+    serde_json::json!({"index": index, "id": id, "type": "function",
+        "function": {"name": "record", "arguments": arguments}})
+}
+
+/// The same as `stream_with_record_tool`, but from OpenAI.
+async fn stream_openai_with_record_tool(
+    first_reply: String,
+) -> (assert_cmd::assert::Assert, String) {
     let server = MockServer::start().await;
     let dir = TempDir::new().unwrap();
     let record_file = dir.path().join("calls");
 
-    // Both calls start before either one gets its arguments.
-    let start = |index: u32, id: &str| {
-        serde_json::json!({"index": index, "id": id, "type": "function",
-            "function": {"name": "record", "arguments": ""}})
-    };
-    let args = |index: u32, arguments: &str| {
-        serde_json::json!({"index": index, "function": {"arguments": arguments}})
-    };
-    let event = |delta: serde_json::Value, finish_reason: Option<&str>| {
-        let data = serde_json::json!({"id": "1", "model": "gpt-4o-mini", "choices": [
-            {"index": 0, "delta": delta, "finish_reason": finish_reason}
-        ]});
-        format!("data: {data}\n\n")
-    };
-    let mut reply: String = [
-        start(0, "call_1"),
-        start(1, "call_2"),
-        args(0, r#"{"label":"A"}"#),
-        args(1, r#"{"label":"B"}"#),
-    ]
-    .into_iter()
-    .map(|call| event(serde_json::json!({"tool_calls": [call]}), None))
-    .collect();
-    reply += &event(serde_json::json!({}), Some("tool_calls"));
-    reply += "data: [DONE]\n\n";
-
     Mock::given(method("POST"))
         .and(match_path("/v1/chat/completions"))
-        .respond_with(ResponseTemplate::new(200).set_body_string(reply))
+        .respond_with(ResponseTemplate::new(200).set_body_string(first_reply))
         .up_to_n_times(1)
         .mount(&server)
         .await;
@@ -1872,16 +1872,41 @@ async fn interleaved_openai_tool_calls_keep_their_arguments() {
         .mount(&server)
         .await;
 
-    let run = llm_with_dir(&dir)
+    let assert = llm_with_dir(&dir)
         .args(["prompt", "-n", "-m", "gpt-4o-mini", "-T", "record", "--sequential-tools", "Go"])
         .env("PATH", path_with_fixtures())
         .env("RECORD_FILE", &record_file)
         .env("OPENAI_BASE_URL", server.uri())
         .env("OPENAI_API_KEY", "sk-test")
         .assert();
+    (assert, fs::read_to_string(&record_file).unwrap_or_default())
+}
 
-    let calls = fs::read_to_string(&record_file).unwrap_or_default();
+#[tokio::test]
+async fn interleaved_openai_tool_calls_keep_their_arguments() {
+    // Both calls start before either one gets its arguments.
+    let args = |index: u32, arguments: &str| {
+        serde_json::json!({"index": index, "function": {"arguments": arguments}})
+    };
+    let reply = openai_tool_call_stream(&[
+        openai_record_call(0, "call_1", ""),
+        openai_record_call(1, "call_2", ""),
+        args(0, r#"{"label":"A"}"#),
+        args(1, r#"{"label":"B"}"#),
+    ]);
+    let (run, calls) = stream_openai_with_record_tool(reply).await;
     assert_eq!(calls, "{\"label\":\"A\"}\n{\"label\":\"B\"}\n");
+    run.success().stdout(predicate::str::contains("Done."));
+}
+
+#[tokio::test]
+async fn repeated_openai_call_header_runs_the_tool_once() {
+    let reply = openai_tool_call_stream(&[
+        openai_record_call(0, "call_1", ""),
+        openai_record_call(0, "call_1", r#"{"label":"A"}"#),
+    ]);
+    let (run, calls) = stream_openai_with_record_tool(reply).await;
+    assert_eq!(calls, "{\"label\":\"A\"}\n");
     run.success().stdout(predicate::str::contains("Done."));
 }
 

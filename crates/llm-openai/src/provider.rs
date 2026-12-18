@@ -48,38 +48,53 @@ struct PendingCall {
 }
 
 impl PendingCalls {
-    /// A delta with a name starts a call. Arguments belong to the latest call
-    /// with that index, because some servers send index 0 for every call.
-    /// Arguments that match no call are an error: dropping them could run a
-    /// tool with none.
+    /// A delta with a name starts a call, unless it repeats the index, ID and
+    /// name of an earlier one: some servers send those with every fragment.
+    /// Arguments with no name, or a blank one, belong to the latest call with
+    /// that index, because some servers send index 0 for every call. Arguments
+    /// that match no call are an error: dropping them could run a tool with
+    /// none.
     fn add(&mut self, delta: &DeltaToolCall) -> Result<()> {
         let Some(function) = &delta.function else {
             return Ok(());
         };
-        if let Some(name) = &function.name {
-            self.0.push(PendingCall {
-                index: delta.index,
-                id: delta.id.clone(),
-                name: name.clone(),
-                arguments: String::new(),
-            });
-        }
+        let name = function.name.as_deref().filter(|name| !name.trim().is_empty());
+        let call = match name {
+            Some(name) => Some(self.find_or_start(delta.index, delta.id.as_deref(), name)),
+            None => self.0.iter_mut().rfind(|call| call.index == delta.index),
+        };
         if let Some(arguments) = &function.arguments
             && !arguments.is_empty()
         {
-            let call = self
-                .0
-                .iter_mut()
-                .rfind(|call| call.index == delta.index)
-                .ok_or_else(|| {
-                    LlmError::Provider(format!(
-                        "received arguments for an unknown tool call (index {})",
-                        delta.index
-                    ))
-                })?;
+            let call = call.ok_or_else(|| {
+                LlmError::Provider(format!(
+                    "received arguments for an unknown tool call (index {})",
+                    delta.index
+                ))
+            })?;
             call.arguments.push_str(arguments);
         }
         Ok(())
+    }
+
+    /// The call with this index, ID and name. Without an ID, two calls to one
+    /// tool look the same as a repeated header, so it always starts a new one.
+    fn find_or_start(&mut self, index: u32, id: Option<&str>, name: &str) -> &mut PendingCall {
+        let known = id.filter(|id| !id.trim().is_empty()).and_then(|id| {
+            self.0.iter().position(|call| {
+                call.index == index && call.id.as_deref() == Some(id) && call.name == name
+            })
+        });
+        let position = known.unwrap_or_else(|| {
+            self.0.push(PendingCall {
+                index,
+                id: id.map(String::from),
+                name: name.to_string(),
+                arguments: String::new(),
+            });
+            self.0.len() - 1
+        });
+        &mut self.0[position]
     }
 
     fn into_chunks(self) -> impl Iterator<Item = Chunk> {
@@ -1432,13 +1447,23 @@ data: [DONE]\n\n";
         );
     }
 
-    /// The first delta of a call to `name`.
-    fn call_start(index: u32, id: &str, name: &str) -> (serde_json::Value, Option<&'static str>) {
+    /// A delta with a call's ID and name as well as arguments.
+    fn call_header(
+        index: u32,
+        id: &str,
+        name: &str,
+        arguments: &str,
+    ) -> (serde_json::Value, Option<&'static str>) {
         let delta = serde_json::json!({"tool_calls": [{
             "index": index, "id": id, "type": "function",
-            "function": {"name": name, "arguments": ""}
+            "function": {"name": name, "arguments": arguments}
         }]});
         (delta, None)
+    }
+
+    /// The first delta of a call to `name`.
+    fn call_start(index: u32, id: &str, name: &str) -> (serde_json::Value, Option<&'static str>) {
+        call_header(index, id, name, "")
     }
 
     /// A delta that only carries arguments.
@@ -1502,6 +1527,68 @@ data: [DONE]\n\n";
                 tool_call("call_1", "first", serde_json::json!({"label": "A"})),
                 tool_call("call_2", "second", serde_json::json!({"label": "B"})),
             ]
+        );
+    }
+
+    #[tokio::test]
+    async fn repeated_id_and_name_continue_the_call() {
+        // Some compatible servers send the header with every fragment.
+        let calls = streamed_calls(&[
+            call_header(0, "call_1", "first", r#"{"label":"#),
+            call_header(0, "call_1", "first", r#""A"}"#),
+        ])
+        .await;
+        assert_eq!(
+            calls,
+            vec![tool_call("call_1", "first", serde_json::json!({"label": "A"}))]
+        );
+    }
+
+    #[tokio::test]
+    async fn repeated_headers_sharing_an_index_stay_separate() {
+        let calls = streamed_calls(&[
+            call_header(0, "call_1", "first", r#"{"label":"#),
+            call_header(0, "call_2", "second", r#"{"label":"B"}"#),
+            call_header(0, "call_1", "first", r#""A"}"#),
+        ])
+        .await;
+        assert_eq!(
+            calls,
+            vec![
+                tool_call("call_1", "first", serde_json::json!({"label": "A"})),
+                tool_call("call_2", "second", serde_json::json!({"label": "B"})),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn calls_to_one_tool_sharing_an_index_stay_separate() {
+        let calls = streamed_calls(&[
+            call_header(0, "call_1", "first", r#"{"label":"A"}"#),
+            call_header(0, "call_2", "first", r#"{"label":"B"}"#),
+        ])
+        .await;
+        assert_eq!(
+            calls,
+            vec![
+                tool_call("call_1", "first", serde_json::json!({"label": "A"})),
+                tool_call("call_2", "first", serde_json::json!({"label": "B"})),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn blank_name_continues_the_call() {
+        // Azure OpenAI sends an empty name on later chunks.
+        let calls = streamed_calls(&[
+            call_start(0, "call_1", "first"),
+            call_header(0, "", "", r#"{"label":"#),
+            call_header(0, "", "", r#""A"}"#),
+        ])
+        .await;
+        assert_eq!(
+            calls,
+            vec![tool_call("call_1", "first", serde_json::json!({"label": "A"}))]
         );
     }
 
