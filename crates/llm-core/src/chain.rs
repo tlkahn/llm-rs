@@ -167,13 +167,16 @@ pub struct ChainResult {
     /// Set if the prompt had a schema but the chain stopped without an answer.
     /// See [`ChainResult::ensure_answer`].
     pub missing_answer: Option<MissingAnswer>,
+    /// How many of `messages` came from the prompt.
+    history_len: usize,
 }
 
 impl ChainResult {
     /// The text to log for this chain. This is the output, or the last reply if
     /// it was left out of the output because it is not an answer.
     pub fn reply_text(&self) -> String {
-        let last_reply = self.messages.iter().rfind(|m| m.role == Role::Assistant);
+        let new_messages = &self.messages[self.history_len..];
+        let last_reply = new_messages.iter().rfind(|m| m.role == Role::Assistant);
         match last_reply {
             Some(reply) if self.missing_answer.is_some() => reply.content.clone(),
             _ => collect_text(&self.chunks),
@@ -288,6 +291,7 @@ pub async fn chain(
         tool_results: Vec::new(),
         total_usage: None,
         budget_exhausted: false,
+        history_len: messages.len(),
         messages,
         stop_reason: None,
         // Stays set if the loop ends on a tool turn.
@@ -2025,6 +2029,15 @@ mod tests {
         assert_eq!(result.reply_text(), "{}");
         let (result, _) = run_with_tool(Prompt::new("Go"), responses, 5, None).await;
         assert_eq!(result.reply_text(), "Let me check. {}");
+    }
+
+    #[tokio::test]
+    async fn reply_text_ignores_the_prompt_history() {
+        let prompt = schema_prompt()
+            .with_messages(vec![Message::assistant("Old answer."), Message::user("Go")]);
+        let (result, _) = run_with_tool(prompt, vec![], 0, None).await;
+        assert!(result.missing_answer.is_some());
+        assert_eq!(result.reply_text(), "");
     }
 
     #[tokio::test]

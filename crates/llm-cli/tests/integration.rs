@@ -2126,6 +2126,37 @@ async fn log_failure_still_fails_a_successful_prompt() {
 }
 
 #[tokio::test]
+async fn zero_chain_limit_does_not_log_an_old_answer() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(match_path("/v1/chat/completions"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_string(openai_streaming_body("Old answer.")),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    let dir = TempDir::new().unwrap();
+    let run = |args: &[&str]| {
+        llm_with_dir(&dir)
+            .args(["prompt", "-m", "gpt-4o-mini"])
+            .args(args)
+            .env("OPENAI_BASE_URL", server.uri())
+            .env("OPENAI_API_KEY", "sk-test")
+            .assert()
+    };
+    run(&["First"]).success();
+    run(&["-c", "-T", "llm_version", "--schema", "label str", "--chain-limit", "0", "Go"]).code(2);
+
+    let logs: Vec<_> = fs::read_dir(dir.path().join("logs")).unwrap().collect();
+    assert_eq!(logs.len(), 1);
+    let log = fs::read_to_string(logs[0].as_ref().unwrap().path()).unwrap();
+    let last: serde_json::Value = serde_json::from_str(log.lines().last().unwrap()).unwrap();
+    assert_eq!(last["prompt"], "Go");
+    assert_eq!(last["response"], "");
+}
+
+#[tokio::test]
 async fn prompt_schema_fails_when_cut_off_mid_call() {
     let reply = anthropic_sse(&[
         serde_json::json!({"type": "content_block_start", "index": 0,
