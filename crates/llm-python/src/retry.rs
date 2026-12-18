@@ -33,6 +33,10 @@ impl Provider for RetryProvider<'_> {
         self.inner.key_env_var()
     }
 
+    fn default_attachment_types(&self) -> &'static [&'static str] {
+        self.inner.default_attachment_types()
+    }
+
     fn validate(&self, model: &str, prompt: &Prompt) -> Result<()> {
         self.inner.validate(model, prompt)
     }
