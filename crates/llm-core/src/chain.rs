@@ -122,6 +122,8 @@ pub enum MissingAnswer {
     CutOff,
     /// The last reply had no text.
     Empty,
+    /// The last reply was not a single JSON document.
+    NotJson,
 }
 
 /// Result of a chain loop execution.
@@ -158,6 +160,7 @@ impl ChainResult {
                 "the reply was cut off by the token limit (raise max_tokens)"
             }
             Some(MissingAnswer::Empty) => "the model returned an empty reply",
+            Some(MissingAnswer::NotJson) => "the reply is not valid JSON",
         };
         Err(LlmError::Config(format!(
             "no answer matching the schema: {cause}"
@@ -178,8 +181,8 @@ impl ChainResult {
 ///
 /// `on_chunk` is called for every chunk from every iteration. The exception is
 /// a prompt with both a schema and tools: its text must be a single JSON
-/// document, so text that comes with tool calls and an answer that was cut off
-/// or is blank are left out of the output, and each iteration's chunks are
+/// document, so text that comes with tool calls and an answer that is not
+/// complete JSON are left out of the output, and each iteration's chunks are
 /// passed on once it completes. The message history keeps all text.
 ///
 /// The chain accumulates a `Vec<Message>` across iterations so that each
@@ -254,20 +257,26 @@ pub async fn chain(
             iteration_chunks.push(chunk);
         }
 
+        stop_reason = collect_stop_reason(&iteration_chunks);
+        let text = collect_text(&iteration_chunks);
+        // What keeps the text from being an answer, if this is the final turn of
+        // a schema prompt. The text before a cut-off call is a remark. Text
+        // without a call can hit the limit right after its closing brace, so it
+        // only counts as cut off if it is not complete JSON. A refusal is the
+        // model's final word, even without any text.
+        let started_call =
+            iteration_chunks.iter().any(|c| matches!(c, Chunk::ToolCallStart { .. }));
+        let is_json = serde_json::from_str::<serde_json::Value>(&text).is_ok();
+        let answer_problem = match stop_reason {
+            Some(StopReason::Refusal) => None,
+            Some(StopReason::MaxTokens) if started_call || !is_json => Some(MissingAnswer::CutOff),
+            _ if is_json => None,
+            _ if text.trim().is_empty() => Some(MissingAnswer::Empty),
+            _ => Some(MissingAnswer::NotJson),
+        };
         // A reply that was cut off or refused may hold partial tool calls. They
         // must not run, and keeping them without results would make the history
         // invalid for the next request.
-        stop_reason = collect_stop_reason(&iteration_chunks);
-        let text = collect_text(&iteration_chunks);
-        let blank = text.trim().is_empty();
-        // With a schema, the text before a cut-off call is a remark and not an
-        // answer. Text without a call can hit the limit right after its closing
-        // brace, so it only counts as cut off if it is not complete JSON.
-        let answer_cut_off = stop_reason == Some(StopReason::MaxTokens)
-            && (iteration_chunks
-                .iter()
-                .any(|c| matches!(c, Chunk::ToolCallStart { .. }))
-                || serde_json::from_str::<serde_json::Value>(&text).is_err());
         if matches!(
             stop_reason,
             Some(StopReason::MaxTokens | StopReason::Refusal)
@@ -291,7 +300,7 @@ pub async fn chain(
         // Whether the text is the answer is only known once the reply is
         // complete.
         if final_text_only {
-            if !tool_calls.is_empty() || answer_cut_off || blank {
+            if !tool_calls.is_empty() || answer_problem.is_some() {
                 iteration_chunks.retain(|c| !matches!(c, Chunk::Text(_)));
             }
             iteration_chunks.iter().for_each(&mut *on_chunk);
@@ -312,14 +321,7 @@ pub async fn chain(
         messages.push(Message::assistant_with_tool_calls(&text, tool_calls.clone()));
 
         if tool_calls.is_empty() {
-            // A refusal is the model's final word, even without any text.
-            missing_answer = missing_answer.and(if answer_cut_off {
-                Some(MissingAnswer::CutOff)
-            } else if blank && stop_reason != Some(StopReason::Refusal) {
-                Some(MissingAnswer::Empty)
-            } else {
-                None
-            });
+            missing_answer = missing_answer.and(answer_problem);
             break;
         }
 
@@ -1832,6 +1834,27 @@ mod tests {
             Some(
                 "config error: no answer matching the schema: the model returned an empty reply"
             )
+        );
+    }
+
+    const WRAPPED_JSON: &str = "Here you go: {\"label\": \"A\"}";
+
+    #[tokio::test]
+    async fn chain_with_schema_omits_an_answer_that_is_not_json() {
+        let responses = vec![text_then_tool_call("Let me check."), text_response(WRAPPED_JSON)];
+        let (result, streamed) = run_with_tool(schema_prompt(), responses, 5, None).await;
+        assert_eq!(collect_text(&result.chunks), "");
+        assert_eq!(streamed, "");
+        assert_eq!(result.messages.last().unwrap().content, WRAPPED_JSON);
+    }
+
+    #[tokio::test]
+    async fn ensure_answer_fails_when_the_answer_is_not_json() {
+        let responses = vec![text_then_tool_call("Let me check."), text_response(WRAPPED_JSON)];
+        let (result, _) = run_with_tool(schema_prompt(), responses, 5, None).await;
+        assert_eq!(
+            result.ensure_answer().err().map(|e| e.to_string()).as_deref(),
+            Some("config error: no answer matching the schema: the reply is not valid JSON")
         );
     }
 

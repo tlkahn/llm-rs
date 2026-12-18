@@ -2026,6 +2026,16 @@ async fn prompt_schema_fails_when_the_answer_is_blank() {
         .stderr(predicate::str::contains("the model returned an empty reply"));
 }
 
+#[tokio::test]
+async fn prompt_schema_fails_when_the_answer_is_not_json() {
+    let reply = text_reply(r#"{"label":"unfinished"#, "end_turn");
+    let (run, _) = stream_with_record_tool(reply, &["--schema", "label str"]).await;
+    run.code(2)
+        .stdout("")
+        .stderr(predicate::str::contains("the reply is not valid JSON"))
+        .stderr(predicate::str::contains("max_tokens").not());
+}
+
 #[test]
 fn help_shows_plugins_subcommand() {
     llm()
