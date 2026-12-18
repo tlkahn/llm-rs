@@ -569,12 +569,14 @@ impl LlmClient {
         let duration_ms = start.elapsed().as_millis() as u64;
         let answer = chain_result.ensure_answer();
         let text = llm_core::collect_text(&chain_result.chunks);
+        // Differs from `text` if the answer failed.
+        let logged = [Chunk::Text(chain_result.reply_text())];
         let tool_calls = llm_core::collect_tool_calls(&chain_result.chunks);
         self.auto_log(
             user_text,
             system,
             &options,
-            &chain_result.chunks,
+            &logged,
             tool_calls,
             chain_result.tool_results,
             chain_result.total_usage,

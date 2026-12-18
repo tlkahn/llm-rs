@@ -639,7 +639,8 @@ impl LlmClient {
             user_text,
             system,
             options,
-            text.clone(),
+            // Differs from `text` if the answer failed.
+            result.reply_text(),
             tool_calls,
             result.tool_results,
             result.total_usage,

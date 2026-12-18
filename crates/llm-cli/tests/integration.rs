@@ -807,17 +807,34 @@ async fn prompt_schema_fails_at_chain_limit() {
         .stderr(predicate::str::contains("no answer matching the schema"));
 }
 
+/// The response in the log. Panics unless there is exactly one.
+fn logged_response(dir: &TempDir) -> serde_json::Value {
+    let logs: Vec<_> = fs::read_dir(dir.path().join("logs"))
+        .expect("nothing was logged")
+        .collect();
+    assert_eq!(logs.len(), 1);
+    let log = fs::read_to_string(logs[0].as_ref().unwrap().path()).unwrap();
+    let lines: Vec<_> = log.lines().collect();
+    assert_eq!(lines.len(), 2, "{log}");
+    serde_json::from_str(lines[1]).unwrap()
+}
+
 #[tokio::test]
 async fn prompt_schema_failure_is_logged() {
     let dir = TempDir::new().unwrap();
     schema_prompt_at_chain_limit(&dir, &[]).await.code(2);
 
-    let logs: Vec<_> = fs::read_dir(dir.path().join("logs")).unwrap().collect();
-    assert_eq!(logs.len(), 1);
-    let log = fs::read_to_string(logs[0].as_ref().unwrap().path()).unwrap();
-    let record: serde_json::Value = serde_json::from_str(log.lines().nth(1).unwrap()).unwrap();
+    let record = logged_response(&dir);
     assert_eq!(record["tool_calls"][0]["name"], "llm_version");
     assert_eq!(record["tool_results"].as_array().map(Vec::len), Some(1));
+}
+
+#[tokio::test]
+async fn failed_schema_answer_is_logged() {
+    // The next `llm prompt -c` sends it to the model.
+    let dir = TempDir::new().unwrap();
+    schema_prompt_at_chain_limit(&dir, &[]).await.code(2).stdout("");
+    assert_eq!(logged_response(&dir)["response"], "Let me check.");
 }
 
 #[tokio::test]

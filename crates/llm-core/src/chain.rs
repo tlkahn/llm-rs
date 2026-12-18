@@ -7,7 +7,7 @@ use crate::provider::Provider;
 use crate::stream::{
     Chunk, StopReason, collect_stop_reason, collect_text, collect_usage, try_collect_tool_calls,
 };
-use crate::types::{Message, Prompt, Tool, ToolCall, ToolResult, Usage};
+use crate::types::{Message, Prompt, Role, Tool, ToolCall, ToolResult, Usage};
 
 /// Trait for executing tool calls. Implement this to provide tool execution logic.
 ///
@@ -169,6 +169,16 @@ pub struct ChainResult {
 }
 
 impl ChainResult {
+    /// The text to log for this chain. This is the output, or the last reply if
+    /// it was left out of the output because it is not an answer.
+    pub fn reply_text(&self) -> String {
+        let last_reply = self.messages.iter().rfind(|m| m.role == Role::Assistant);
+        match last_reply {
+            Some(reply) if self.missing_answer.is_some() => reply.content.clone(),
+            _ => collect_text(&self.chunks),
+        }
+    }
+
     /// Fail if the prompt had a schema and the chain stopped before the model
     /// gave its answer. Callers with tools and a schema should check this
     /// before using the text.
@@ -1899,6 +1909,22 @@ mod tests {
             result.ensure_answer().err().map(|e| e.to_string()).as_deref(),
             Some("config error: no answer matching the schema: the reply is not valid JSON")
         );
+    }
+
+    #[tokio::test]
+    async fn reply_text_returns_a_failed_answer() {
+        let responses = vec![text_then_tool_call("Let me check."), text_response(WRAPPED_JSON)];
+        let (result, _) = run_with_tool(schema_prompt(), responses, 5, None).await;
+        assert_eq!(result.reply_text(), WRAPPED_JSON);
+    }
+
+    #[tokio::test]
+    async fn reply_text_is_the_output_when_there_is_an_answer() {
+        let responses = vec![text_then_tool_call("Let me check. "), text_response("{}")];
+        let (result, _) = run_with_tool(schema_prompt(), responses.clone(), 5, None).await;
+        assert_eq!(result.reply_text(), "{}");
+        let (result, _) = run_with_tool(Prompt::new("Go"), responses, 5, None).await;
+        assert_eq!(result.reply_text(), "Let me check. {}");
     }
 
     #[tokio::test]
