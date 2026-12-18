@@ -128,9 +128,9 @@ pub struct ChainResult {
     pub messages: Vec<Message>,
     /// Why the final iteration stopped, if the provider reported it.
     pub stop_reason: Option<StopReason>,
-    /// Whether the prompt had a schema but the chain stopped before a reply
-    /// without tool calls. A call that was cut off counts as one. See
-    /// [`ChainResult::ensure_answer`].
+    /// Whether the prompt had a schema but the chain stopped without an
+    /// answer: the model was still calling tools, or the token limit cut off
+    /// its last reply. See [`ChainResult::ensure_answer`].
     pub missing_answer: bool,
 }
 
@@ -145,7 +145,7 @@ impl ChainResult {
         // Calls in a cut-off reply are dropped, so a chain that hit its limit or
         // budget never ends with `MaxTokens`.
         let cause = if self.stop_reason == Some(StopReason::MaxTokens) {
-            "the reply was cut off by the token limit during a tool call (raise max_tokens)"
+            "the reply was cut off by the token limit (raise max_tokens)"
         } else {
             "the chain limit or budget was reached while the model was still calling tools"
         };
@@ -168,9 +168,9 @@ impl ChainResult {
 ///
 /// `on_chunk` is called for every chunk from every iteration. The exception is
 /// a prompt with both a schema and tools: its text must be a single JSON
-/// document, so text that comes with tool calls, even one that was cut off, is
-/// left out of the output, and each iteration's chunks are passed on once it
-/// completes. The message history keeps all text.
+/// document, so text that comes with tool calls and an answer that was cut off
+/// are left out of the output, and each iteration's chunks are passed on once
+/// it completes. The message history keeps all text.
 ///
 /// The chain accumulates a `Vec<Message>` across iterations so that each
 /// provider call sees the full conversation history (user, assistant+tools,
@@ -246,11 +246,15 @@ pub async fn chain(
         // must not run, and keeping them without results would make the history
         // invalid for the next request.
         stop_reason = collect_stop_reason(&iteration_chunks);
-        // The text before a cut-off call is still a remark, not an answer.
-        let cut_off_call = stop_reason == Some(StopReason::MaxTokens)
-            && iteration_chunks
+        let text = collect_text(&iteration_chunks);
+        // With a schema, the text before a cut-off call is a remark and not an
+        // answer. Text without a call can hit the limit right after its closing
+        // brace, so it only counts as cut off if it is not complete JSON.
+        let answer_cut_off = stop_reason == Some(StopReason::MaxTokens)
+            && (iteration_chunks
                 .iter()
-                .any(|c| matches!(c, Chunk::ToolCallStart { .. }));
+                .any(|c| matches!(c, Chunk::ToolCallStart { .. }))
+                || serde_json::from_str::<serde_json::Value>(&text).is_err());
         if matches!(
             stop_reason,
             Some(StopReason::MaxTokens | StopReason::Refusal)
@@ -263,7 +267,6 @@ pub async fn chain(
         // One malformed call fails the whole reply, before any tool runs.
         let tool_calls = try_collect_tool_calls(&iteration_chunks)?;
         let usage = collect_usage(&iteration_chunks);
-        let text = collect_text(&iteration_chunks);
 
         // Accumulate usage
         cumulative_usage = match (&cumulative_usage, &usage) {
@@ -272,9 +275,10 @@ pub async fn chain(
             (cum, None) => cum.clone(),
         };
 
-        // Whether the text is a remark is only known once the reply is complete.
+        // Whether the text is the answer is only known once the reply is
+        // complete.
         if final_text_only {
-            if !tool_calls.is_empty() || cut_off_call {
+            if !tool_calls.is_empty() || answer_cut_off {
                 iteration_chunks.retain(|c| !matches!(c, Chunk::Text(_)));
             }
             iteration_chunks.iter().for_each(&mut *on_chunk);
@@ -295,7 +299,7 @@ pub async fn chain(
         messages.push(Message::assistant_with_tool_calls(&text, tool_calls.clone()));
 
         if tool_calls.is_empty() {
-            missing_answer &= cut_off_call;
+            missing_answer &= answer_cut_off;
             break;
         }
 
@@ -1710,9 +1714,53 @@ mod tests {
             result.ensure_answer().err().map(|e| e.to_string()).as_deref(),
             Some(
                 "config error: no answer matching the schema: the reply was cut off by \
-                 the token limit during a tool call (raise max_tokens)"
+                 the token limit (raise max_tokens)"
             )
         );
+    }
+
+    /// A reply without tool calls that ends at the token limit.
+    fn text_at_the_token_limit(text: &str) -> Vec<Chunk> {
+        with_stop(text_response(text), StopReason::MaxTokens)
+    }
+
+    #[tokio::test]
+    async fn chain_with_schema_omits_cut_off_answer() {
+        let responses = vec![text_at_the_token_limit("{\"label\": \"A")];
+        let (result, streamed) = run_with_tool(schema_prompt(), responses, 5, None).await;
+        assert_eq!(collect_text(&result.chunks), "");
+        assert_eq!(streamed, "");
+        assert_eq!(result.messages[1].content, "{\"label\": \"A");
+    }
+
+    #[tokio::test]
+    async fn ensure_answer_fails_when_answer_is_cut_off() {
+        let responses = vec![text_at_the_token_limit("{\"label\": \"A")];
+        let (result, _) = run_with_tool(schema_prompt(), responses, 5, None).await;
+        assert_eq!(
+            result.ensure_answer().err().map(|e| e.to_string()).as_deref(),
+            Some(
+                "config error: no answer matching the schema: the reply was cut off by \
+                 the token limit (raise max_tokens)"
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn complete_answer_at_the_token_limit_passes() {
+        let responses = vec![text_at_the_token_limit("{\"label\": \"A\"}")];
+        let (result, streamed) = run_with_tool(schema_prompt(), responses, 5, None).await;
+        assert!(result.ensure_answer().is_ok());
+        assert_eq!(collect_text(&result.chunks), "{\"label\": \"A\"}");
+        assert_eq!(streamed, "{\"label\": \"A\"}");
+    }
+
+    #[tokio::test]
+    async fn ensure_answer_fails_when_the_limit_leaves_no_text() {
+        // Thinking can use up the whole limit.
+        let responses = vec![with_stop(vec![Chunk::Done], StopReason::MaxTokens)];
+        let (result, _) = run_with_tool(schema_prompt(), responses, 5, None).await;
+        assert!(matches!(result.ensure_answer(), Err(LlmError::Config(_))));
     }
 
     #[tokio::test]

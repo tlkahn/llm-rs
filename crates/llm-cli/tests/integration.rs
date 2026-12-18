@@ -1910,6 +1910,32 @@ async fn prompt_schema_fails_when_cut_off_mid_call() {
         .stderr(predicate::str::contains("raise max_tokens"));
 }
 
+/// A complete text block, then the stop reason `max_tokens`.
+fn text_at_the_token_limit(text: &str) -> String {
+    anthropic_sse(&[
+        serde_json::json!({"type": "content_block_start", "index": 0,
+            "content_block": {"type": "text", "text": ""}}),
+        serde_json::json!({"type": "content_block_delta", "index": 0,
+            "delta": {"type": "text_delta", "text": text}}),
+        serde_json::json!({"type": "content_block_stop", "index": 0}),
+        serde_json::json!({
+            "type": "message_delta",
+            "delta": {"stop_reason": "max_tokens"},
+            "usage": {"output_tokens": 5}
+        }),
+        serde_json::json!({"type": "message_stop"}),
+    ])
+}
+
+#[tokio::test]
+async fn prompt_schema_fails_when_answer_is_cut_off() {
+    let reply = text_at_the_token_limit(r#"{"label": "A"#);
+    let (run, _) = stream_with_record_tool(reply, &["--schema", "label str"]).await;
+    run.code(2)
+        .stdout("")
+        .stderr(predicate::str::contains("raise max_tokens"));
+}
+
 #[test]
 fn help_shows_plugins_subcommand() {
     llm()
