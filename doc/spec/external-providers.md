@@ -201,7 +201,7 @@ Stdout is a single `ProviderResponse` JSON object:
 
 ### Errors
 
-Exit code non-zero with a human-readable error message on stderr. llm-rs captures stderr and reports it as a provider error.
+Exit code non-zero with a human-readable error message on stderr. llm-rs captures stderr and reports it as a provider error. When streaming, only the end of a long stderr (the last 8 KiB) is reported, so print the cause of a failure last.
 
 ```
 $ echo '...' | llm-provider-mistral --model bad-model --stream

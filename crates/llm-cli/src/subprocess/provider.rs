@@ -1,14 +1,24 @@
 use std::path::PathBuf;
+use std::process::ExitStatus;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use llm_core::{Chunk, LlmError, ModelInfo, Prompt, Provider, ResponseStream};
-use tokio::io::AsyncBufReadExt;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt};
+use tokio::process::ChildStderr;
+use tokio::task::JoinHandle;
 
 use super::discovery::{self, KeyRequirement};
 use super::protocol::{ProtocolChunk, ProviderRequest, ProviderResponse};
 
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// How long to wait for the rest of stderr after a process has failed.
+const STDERR_GRACE: Duration = Duration::from_millis(500);
+
+/// How much of the end of stderr to keep for the error message.
+const STDERR_LIMIT: usize = 8 * 1024;
 
 /// A provider backed by an external subprocess (`llm-provider-*`).
 pub struct SubprocessProvider {
@@ -58,19 +68,49 @@ impl SubprocessProvider {
     }
 }
 
+/// Reads a process's stderr in the background, so that the process never blocks
+/// on a full pipe. Keeps the last `STDERR_LIMIT` bytes.
+struct StderrDrain {
+    output: Arc<Mutex<Vec<u8>>>,
+    task: JoinHandle<()>,
+}
+
+impl StderrDrain {
+    fn start(mut stderr: ChildStderr) -> Self {
+        let output = Arc::new(Mutex::new(Vec::new()));
+        let shared = Arc::clone(&output);
+        let task = tokio::spawn(async move {
+            let mut buf = [0; 4096];
+            while let Ok(n @ 1..) = stderr.read(&mut buf).await {
+                let mut output = shared.lock().unwrap();
+                output.extend_from_slice(&buf[..n]);
+                let excess = output.len().saturating_sub(STDERR_LIMIT);
+                output.drain(..excess);
+            }
+        });
+        Self { output, task }
+    }
+
+    /// Return the output once stderr closes. A background process that
+    /// inherited stderr can keep it open, so the wait is limited.
+    async fn finish(self) -> Vec<u8> {
+        let _ = tokio::time::timeout(STDERR_GRACE, self.task).await;
+        std::mem::take(&mut *self.output.lock().unwrap())
+    }
+}
+
 /// Return an error with the process's stderr if it exited with a failure.
-fn check_exit(output: &std::process::Output) -> llm_core::Result<()> {
-    if output.status.success() {
+fn check_exit(status: ExitStatus, stderr: &[u8]) -> llm_core::Result<()> {
+    if status.success() {
         return Ok(());
     }
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stderr = String::from_utf8_lossy(stderr);
     let message = match stderr.trim() {
         "" => "no error message",
         text => text,
     };
     Err(LlmError::Provider(format!(
-        "subprocess provider exited with {}: {message}",
-        output.status
+        "subprocess provider exited with {status}: {message}"
     )))
 }
 
@@ -125,6 +165,10 @@ impl Provider for SubprocessProvider {
                 ))
             })?;
 
+        // Read stderr from the start. Once the pipe is full, the process blocks.
+        let stderr = if stream { child.stderr.take() } else { None };
+        let stderr = stderr.map(StderrDrain::start);
+
         // Write request to stdin
         if let Some(mut stdin) = child.stdin.take() {
             use tokio::io::AsyncWriteExt;
@@ -161,9 +205,13 @@ impl Provider for SubprocessProvider {
                 }
 
                 // A failed process may have stopped partway through the reply.
-                let output = child.wait_with_output().await
+                let status = child.wait().await
                     .map_err(|e| LlmError::Provider(format!("subprocess wait error: {e}")))?;
-                check_exit(&output)?;
+                let stderr = match stderr {
+                    Some(drain) if !status.success() => drain.finish().await,
+                    _ => Vec::new(),
+                };
+                check_exit(status, &stderr)?;
             };
 
             Ok(Box::pin(stream))
@@ -173,7 +221,7 @@ impl Provider for SubprocessProvider {
                 LlmError::Provider(format!("subprocess execution error: {e}"))
             })?;
 
-            check_exit(&output)?;
+            check_exit(output.status, &output.stderr)?;
 
             let resp: ProviderResponse =
                 serde_json::from_slice(&output.stdout).map_err(|e| {
@@ -403,6 +451,83 @@ exit 1
         let err = items[1].as_ref().unwrap_err().to_string();
         assert!(err.contains("exited with"), "got: {err}");
         assert!(err.contains("quota used up"), "got: {err}");
+    }
+
+    /// Stream one reply from a provider that reads its request, then runs
+    /// `script`. Panics if that takes longer than 5 seconds.
+    async fn stream_from_script(script: &str) -> Vec<llm_core::Result<Chunk>> {
+        let dir = tempfile::TempDir::new().unwrap();
+        let binary = write_script(
+            dir.path(),
+            "llm-provider-script",
+            &format!("#!/bin/sh\nread _\n{script}"),
+        );
+        let provider = SubprocessProvider::new(
+            binary,
+            "script".into(),
+            vec![ModelInfo::new("script-model")],
+            KeyRequirement {
+                needed: false,
+                env_var: None,
+            },
+        );
+        let prompt = Prompt::new("test");
+        let reply = async {
+            let stream = provider.execute("script-model", &prompt, None, true).await;
+            stream.unwrap().collect().await
+        };
+        tokio::time::timeout(Duration::from_secs(5), reply)
+            .await
+            .expect("the provider did not finish in time")
+    }
+
+    #[tokio::test]
+    async fn streaming_survives_large_stderr() {
+        // Far more than a pipe holds, so the process blocks until it is read.
+        let items = stream_from_script(
+            r#"echo '{"type":"text","content":"hi"}'
+head -c 2097152 /dev/zero | tr '\0' x >&2
+exit 1
+"#,
+        )
+        .await;
+        assert_eq!(items.len(), 2, "got {} items", items.len());
+        assert_eq!(items[0].as_ref().unwrap(), &Chunk::Text("hi".into()));
+        let err = items[1].as_ref().unwrap_err().to_string();
+        assert!(err.contains("exited with"), "got {} bytes", err.len());
+    }
+
+    #[tokio::test]
+    async fn streaming_success_ignores_inherited_stderr() {
+        // The background process keeps stderr open after the provider exits.
+        let items = stream_from_script(
+            r#"echo '{"type":"text","content":"hi"}'
+sleep 10 >/dev/null &
+exit 0
+"#,
+        )
+        .await;
+        assert_eq!(items.len(), 1, "{items:?}");
+        assert_eq!(items[0].as_ref().unwrap(), &Chunk::Text("hi".into()));
+    }
+
+    #[tokio::test]
+    async fn streaming_failure_reports_stderr_despite_inherited_handle() {
+        let items = stream_from_script("echo oops >&2\nsleep 10 >/dev/null &\nexit 1\n").await;
+        assert_eq!(items.len(), 1, "{items:?}");
+        let err = items[0].as_ref().unwrap_err().to_string();
+        assert!(err.contains("oops"), "got: {err}");
+    }
+
+    #[tokio::test]
+    async fn streaming_error_keeps_only_the_end_of_stderr() {
+        let items = stream_from_script(
+            "head -c 100000 /dev/zero | tr '\\0' x >&2\necho 'the real cause' >&2\nexit 1\n",
+        )
+        .await;
+        let err = items[0].as_ref().unwrap_err().to_string();
+        assert!(err.ends_with("the real cause"), "got {} bytes", err.len());
+        assert!(err.len() < STDERR_LIMIT + 200, "got {} bytes", err.len());
     }
 
     #[tokio::test]

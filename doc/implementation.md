@@ -86,6 +86,8 @@ Surgical cfg-gating — `llm-core` had `tokio` as a dependency but never used it
 
 **PATH scanning deduplication.** The same binary in multiple PATH directories must return only the first occurrence (matching `which` semantics). A `HashSet<String>` tracks seen filenames.
 
+**Drain stderr while a provider streams.** A pipe holds only a limited amount, so a process that writes a lot of stderr blocks until someone reads it. Reading stderr after stdout closes is therefore a deadlock: the process never gets to close stdout. `StderrDrain` reads it from the moment the process starts and keeps the last 8 KiB for the error message. A second trap is that a background process can inherit stderr and keep it open long after the provider exits, so waiting for the end of stderr (as `wait_with_output()` does) delays the reply. The streaming path waits for the process itself, ignores stderr on success, and waits at most 500 ms for the rest of it on failure. The non-streaming path still uses `wait_with_output()`, which reads both pipes at once but does wait for such a background process.
+
 **Arguments-only stdin for tools.** The tool protocol sends only `arguments` JSON, not the full `ToolCall` envelope. Simpler for tool implementors — they don't parse a wrapper.
 
 ---
