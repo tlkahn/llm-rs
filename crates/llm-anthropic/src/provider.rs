@@ -231,6 +231,9 @@ impl Provider for AnthropicProvider {
             let parse_future = async move {
                 let mut parser = SseParser::new();
                 let mut input_tokens: Option<u64> = None;
+                // Claude streams tool input as deltas and starts the block with
+                // `{}`. Some servers may put all of it in the block start.
+                let mut start_input: Option<serde_json::Value> = None;
                 // Cleared by later content, which the stop reason cannot cover.
                 let mut stopped = false;
                 let mut byte_stream = std::pin::pin!(byte_stream);
@@ -240,6 +243,17 @@ impl Provider for AnthropicProvider {
                         Ok(bytes) => {
                             parser.feed(&bytes);
                             while let Some(event) = parser.next_event() {
+                                let ends_block = matches!(
+                                    event,
+                                    StreamEvent::ContentBlockStart { .. }
+                                        | StreamEvent::ContentBlockStop { .. }
+                                        | StreamEvent::MessageDelta { .. }
+                                        | StreamEvent::MessageStop
+                                );
+                                if ends_block && let Some(input) = start_input.take() {
+                                    let content = input.to_string();
+                                    let _ = tx.send(Ok(Chunk::ToolCallDelta { content })).await;
+                                }
                                 match &event {
                                     StreamEvent::MessageStart { message } => {
                                         if let Some(usage) = &message.usage {
@@ -259,6 +273,10 @@ impl Provider for AnthropicProvider {
                                                     id: content_block.id.clone(),
                                                 }))
                                                 .await;
+                                            start_input = content_block
+                                                .input
+                                                .clone()
+                                                .filter(|input| *input != serde_json::json!({}));
                                         }
                                     }
                                     StreamEvent::ContentBlockDelta { delta, .. } => {
@@ -275,6 +293,7 @@ impl Provider for AnthropicProvider {
                                             && let Some(json) = &delta.partial_json
                                             && !json.is_empty()
                                         {
+                                            start_input = None;
                                             let _ = tx
                                                 .send(Ok(Chunk::ToolCallDelta {
                                                     content: json.clone(),
@@ -1203,6 +1222,58 @@ data: {\"type\":\"message_stop\"}\n\n";
         assert_eq!(tool_calls[0].name, "get_weather");
         assert_eq!(tool_calls[0].tool_call_id.as_deref(), Some("toolu_1"));
         assert_eq!(tool_calls[0].arguments, serde_json::json!({"location": "Paris"}));
+    }
+
+    /// Stream `events`, then a "tool_use" stop, and return the tool calls.
+    async fn streamed_calls(events: &[serde_json::Value]) -> Vec<llm_core::ToolCall> {
+        let server = sse_server(&[events, &[message_delta("tool_use")]].concat()).await;
+        let chunks = run(&server, "claude-haiku-5-5", &Prompt::new("Hi"), true).await;
+        llm_core::collect_tool_calls(&chunks)
+    }
+
+    fn call_start(id: &str, input: serde_json::Value) -> serde_json::Value {
+        block_start(serde_json::json!({
+            "type": "tool_use", "id": id, "name": "get_weather", "input": input
+        }))
+    }
+
+    fn block_stop() -> serde_json::Value {
+        serde_json::json!({"type": "content_block_stop", "index": 0})
+    }
+
+    #[tokio::test]
+    async fn input_in_the_block_start_is_kept() {
+        let input = serde_json::json!({"city": "Paris"});
+        let calls = streamed_calls(&[call_start("toolu_1", input.clone()), block_stop()]).await;
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].arguments, input);
+    }
+
+    #[tokio::test]
+    async fn deltas_replace_the_input_in_the_block_start() {
+        let calls = streamed_calls(&[
+            call_start("toolu_1", serde_json::json!({"city": "Paris"})),
+            serde_json::json!({"type": "ping"}),
+            block_delta(serde_json::json!({
+                "type": "input_json_delta", "partial_json": r#"{"city": "Rome"}"#
+            })),
+            block_stop(),
+        ])
+        .await;
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].arguments, serde_json::json!({"city": "Rome"}));
+    }
+
+    #[tokio::test]
+    async fn inputs_in_two_block_starts_stay_separate() {
+        // The blocks are not closed, so the next start has to end the first.
+        let calls = streamed_calls(&[
+            call_start("toolu_1", serde_json::json!({"city": "Paris"})),
+            call_start("toolu_2", serde_json::json!({"city": "Rome"})),
+        ])
+        .await;
+        let cities: Vec<_> = calls.iter().map(|call| &call.arguments["city"]).collect();
+        assert_eq!(cities, ["Paris", "Rome"]);
     }
 
     #[tokio::test]
