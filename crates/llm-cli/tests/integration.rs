@@ -1911,6 +1911,16 @@ async fn repeated_openai_call_header_runs_the_tool_once() {
 }
 
 #[tokio::test]
+async fn blank_finish_reason_does_not_run_the_tool() {
+    let call = openai_record_call(0, "call_1", "");
+    let reply = openai_event(serde_json::json!({"tool_calls": [call]}), Some(""));
+    let (run, calls) = stream_openai_with_record_tool(reply).await;
+    assert_eq!(calls, "", "the tool ran");
+    run.code(3)
+        .stderr(predicate::str::contains("the stream ended before the reply was complete"));
+}
+
+#[tokio::test]
 async fn prompt_schema_fails_when_cut_off_mid_call() {
     let reply = anthropic_sse(&[
         serde_json::json!({"type": "content_block_start", "index": 0,

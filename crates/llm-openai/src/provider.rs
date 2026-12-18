@@ -22,14 +22,19 @@ fn uses_max_completion_tokens(model: &str) -> bool {
     model.starts_with("gpt-6")
 }
 
-fn map_finish_reason(reason: &str) -> StopReason {
-    match reason {
+/// `None` for a blank reason: some servers send "" instead of `null` while the
+/// reply is still running.
+fn map_finish_reason(reason: &str) -> Option<StopReason> {
+    if reason.trim().is_empty() {
+        return None;
+    }
+    Some(match reason {
         "stop" => StopReason::EndTurn,
         "tool_calls" => StopReason::ToolUse,
         "length" => StopReason::MaxTokens,
         "content_filter" => StopReason::Refusal,
         other => StopReason::Other(other.to_string()),
-    }
+    })
 }
 
 /// Tool calls of a streamed reply, in the order they started.
@@ -326,8 +331,10 @@ impl Provider for OpenAiProvider {
                             while let Some(event) = parser.next_event() {
                                 // Map StreamChunk → Chunk(s)
                                 for choice in &event.choices {
-                                    if let Some(reason) = &choice.finish_reason {
-                                        stop_reason = Some(map_finish_reason(reason));
+                                    if let Some(reason) =
+                                        choice.finish_reason.as_deref().and_then(map_finish_reason)
+                                    {
+                                        stop_reason = Some(reason);
                                     }
                                     if let Some(content) = &choice.delta.content
                                         && !content.is_empty()
@@ -414,7 +421,7 @@ impl Provider for OpenAiProvider {
                 .choices
                 .first()
                 .and_then(|c| c.finish_reason.as_deref())
-                .map(map_finish_reason);
+                .and_then(map_finish_reason);
 
             if let Some(choice) = resp.choices.first()
                 && let Some(msg) = &choice.message
@@ -1445,6 +1452,45 @@ data: [DONE]\n\n";
             items[0].as_ref().unwrap_err().to_string(),
             "provider error: the stream ended before the reply was complete"
         );
+    }
+
+    #[tokio::test]
+    async fn blank_finish_reason_does_not_complete_the_stream() {
+        // Some servers send "" instead of null while the reply is running.
+        let (call, _) = call_start(0, "call_1", "get_weather");
+        let server = body_server(sse_body(&[(call, Some(""))])).await;
+        let items = stream_items(&server.uri()).await;
+        assert_eq!(items.len(), 1, "{items:?}");
+        assert_eq!(
+            items[0].as_ref().unwrap_err().to_string(),
+            "provider error: the stream ended before the reply was complete"
+        );
+    }
+
+    #[tokio::test]
+    async fn blank_finish_reason_keeps_the_real_one() {
+        let server = delta_server(&[
+            (serde_json::json!({"content": "cut"}), None),
+            (serde_json::json!({}), Some("length")),
+            (serde_json::json!({}), Some("")),
+        ])
+        .await;
+        let chunks = run(&server, "gpt-6-luna", &Prompt::new("Hi"), true).await;
+        assert_eq!(collect_stop_reason(&chunks), Some(StopReason::MaxTokens));
+    }
+
+    #[tokio::test]
+    async fn blank_finish_reason_is_not_reported() {
+        let message = serde_json::json!({"role": "assistant", "content": "ok"});
+        let server = message_server(message.clone(), "").await;
+        let whole = run(&server, "gpt-6-luna", &Prompt::new("Hi"), false).await;
+        let server = delta_server(&[(message, Some(""))]).await;
+        let streamed = run(&server, "gpt-6-luna", &Prompt::new("Hi"), true).await;
+        for chunks in [whole, streamed] {
+            assert_eq!(llm_core::collect_text(&chunks), "ok");
+            assert_eq!(collect_stop_reason(&chunks), None);
+            assert_eq!(chunks.last(), Some(&Chunk::Done));
+        }
     }
 
     /// A delta with a call's ID and name as well as arguments.

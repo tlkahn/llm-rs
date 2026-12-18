@@ -24,12 +24,17 @@ const FIXED_TEMPERATURE_MODELS: &[&str] = &[
     "claude-fable-5-2",
 ];
 
-fn map_stop_reason(reason: &str) -> StopReason {
-    match reason {
+/// `None` for a blank reason, which says nothing about why the reply ended, or
+/// whether it did.
+fn map_stop_reason(reason: &str) -> Option<StopReason> {
+    if reason.trim().is_empty() {
+        return None;
+    }
+    Some(match reason {
         // The reply is cut off just as it is at the output limit.
         "model_context_window_exceeded" => StopReason::MaxTokens,
         other => StopReason::from(other),
-    }
+    })
 }
 
 pub struct AnthropicProvider {
@@ -284,9 +289,10 @@ impl Provider for AnthropicProvider {
                                                 })))
                                                 .await;
                                         }
-                                        if let Some(reason) = &delta.stop_reason {
+                                        if let Some(reason) =
+                                            delta.stop_reason.as_deref().and_then(map_stop_reason)
+                                        {
                                             stopped = true;
-                                            let reason = map_stop_reason(reason);
                                             let _ = tx.send(Ok(Chunk::Stop(reason))).await;
                                         }
                                     }
@@ -362,8 +368,8 @@ impl Provider for AnthropicProvider {
                 details: None,
             })));
 
-            if let Some(reason) = &resp.stop_reason {
-                chunks.push(Ok(Chunk::Stop(map_stop_reason(reason))));
+            if let Some(reason) = resp.stop_reason.as_deref().and_then(map_stop_reason) {
+                chunks.push(Ok(Chunk::Stop(reason)));
             }
 
             chunks.push(Ok(Chunk::Done));
@@ -951,6 +957,26 @@ data: {{\"type\":\"message_stop\"}}\n\n"
         assert_eq!(chunks.last(), Some(&Chunk::Done));
     }
 
+    #[tokio::test]
+    async fn blank_stop_reason_does_not_complete_the_stream() {
+        let server = body_server(sse_body(&[text_delta("Hel"), message_delta("")])).await;
+        let items: Vec<_> = make_provider(&server.uri())
+            .execute("claude-haiku-5-5", &Prompt::new("Hi"), Some("sk-test"), true)
+            .await
+            .unwrap()
+            .collect()
+            .await;
+
+        let last = items.last().unwrap().as_ref();
+        assert_eq!(
+            last.err().map(|e| e.to_string()).as_deref(),
+            Some("provider error: the stream ended before the reply was complete"),
+            "{items:?}"
+        );
+        let stops = items.iter().filter(|i| matches!(i, Ok(Chunk::Stop(_)))).count();
+        assert_eq!(stops, 0, "{items:?}");
+    }
+
     /// A server that promises more than `body`, then closes the connection.
     /// Returns its URL.
     fn dropping_server(body: String) -> String {
@@ -1039,6 +1065,11 @@ data: {{\"type\":\"message_stop\"}}\n\n"
             reported_stop_reasons("model_context_window_exceeded").await,
             [Some(StopReason::MaxTokens), Some(StopReason::MaxTokens)]
         );
+    }
+
+    #[tokio::test]
+    async fn blank_stop_reason_is_not_reported() {
+        assert_eq!(reported_stop_reasons("").await, [None, None]);
     }
 
     #[tokio::test]
