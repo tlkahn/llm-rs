@@ -212,7 +212,7 @@ fn map_tool_result(tr: &llm_core::ToolResult) -> ContentBlock {
         name: None,
         input: None,
         tool_use_id: tr.tool_call_id.clone(),
-        content: Some(tr.output.clone()),
+        content: Some(tr.content().to_string()),
         is_error: tr.error.as_ref().map(|_| true),
         source: None,
     }
@@ -912,5 +912,18 @@ mod tests {
     fn whitespace_text_beside_tool_calls_is_omitted() {
         let messages = sent_around(turn_with_tool_call(" \n"));
         assert_eq!(assistant_blocks(&messages), [("tool_use", None)]);
+    }
+
+    #[test]
+    fn tool_error_is_sent_to_the_model() {
+        let result = llm_core::ToolResult {
+            name: "get_weather".into(),
+            output: String::new(),
+            tool_call_id: Some("toolu_1".into()),
+            error: Some("city not found".into()),
+        };
+        let sent = map_tool_result(&result);
+        assert_eq!(sent.content.as_deref(), Some("city not found"));
+        assert_eq!(sent.is_error, Some(true));
     }
 }

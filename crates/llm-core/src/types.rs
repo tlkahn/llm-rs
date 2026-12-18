@@ -105,6 +105,17 @@ pub struct ToolResult {
     pub error: Option<String>,
 }
 
+impl ToolResult {
+    /// The text to send to the model: the output, or the error of a tool that
+    /// failed without any output.
+    pub fn content(&self) -> &str {
+        match &self.error {
+            Some(error) if self.output.is_empty() => error,
+            _ => &self.output,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "lowercase")]
 pub enum Role {
@@ -452,6 +463,17 @@ mod tests {
             error: Some("timeout".into()),
         };
         assert!(result.error.is_some());
+    }
+
+    #[test]
+    fn tool_result_content_keeps_the_output_of_a_failed_tool() {
+        let result = ToolResult {
+            name: "search".into(),
+            output: "2 of 3 pages".into(),
+            tool_call_id: None,
+            error: Some("timeout".into()),
+        };
+        assert_eq!(result.content(), "2 of 3 pages");
     }
 
     // --- Prompt tests ---
