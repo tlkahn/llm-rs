@@ -1807,6 +1807,28 @@ async fn completed_tool_call_without_arguments_runs_once() {
 }
 
 #[tokio::test]
+async fn malformed_tool_arguments_do_not_run_the_tool() {
+    // The reply is complete, so nothing but the arguments is wrong.
+    let reply = anthropic_sse(&[
+        record_call_start(),
+        serde_json::json!({"type": "content_block_delta", "index": 0,
+            "delta": {"type": "input_json_delta", "partial_json": "{\"lab"}}),
+        serde_json::json!({"type": "content_block_stop", "index": 0}),
+        serde_json::json!({
+            "type": "message_delta",
+            "delta": {"stop_reason": "tool_use"},
+            "usage": {"output_tokens": 5}
+        }),
+        serde_json::json!({"type": "message_stop"}),
+    ]);
+    let (run, calls) = stream_with_record_tool(reply, &[]).await;
+    assert_eq!(calls, "", "the tool ran");
+    run.code(3).stderr(predicate::str::contains(
+        r#"the arguments of tool call "record" are not valid JSON"#,
+    ));
+}
+
+#[tokio::test]
 async fn interleaved_openai_tool_calls_keep_their_arguments() {
     let server = MockServer::start().await;
     let dir = TempDir::new().unwrap();

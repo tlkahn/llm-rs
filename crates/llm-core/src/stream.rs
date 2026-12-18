@@ -73,54 +73,86 @@ pub fn collect_text(chunks: &[Chunk]) -> String {
     text
 }
 
-/// Parse a tool call's argument text. No text means no arguments, which
-/// providers and tools expect as an empty object.
-fn parse_arguments(text: &str) -> serde_json::Value {
-    if text.is_empty() {
-        return serde_json::json!({});
-    }
-    serde_json::from_str(text).unwrap_or_default()
+/// A tool call whose argument text has not been parsed yet.
+struct RawToolCall {
+    name: String,
+    id: Option<String>,
+    arguments: String,
 }
 
-/// Assemble tool calls from a sequence of ToolCallStart/ToolCallDelta chunks.
-pub fn collect_tool_calls(chunks: &[Chunk]) -> Vec<ToolCall> {
+impl RawToolCall {
+    /// Parse the argument text. No text means no arguments, which providers
+    /// and tools expect as an empty object.
+    fn parse_arguments(&self) -> serde_json::Result<serde_json::Value> {
+        if self.arguments.is_empty() {
+            return Ok(serde_json::json!({}));
+        }
+        serde_json::from_str(&self.arguments)
+    }
+
+    fn with_arguments(self, arguments: serde_json::Value) -> ToolCall {
+        ToolCall {
+            name: self.name,
+            arguments,
+            tool_call_id: self.id,
+        }
+    }
+}
+
+/// Assemble the tool calls in `chunks`, without parsing their arguments.
+fn collect_raw_tool_calls(chunks: &[Chunk]) -> Vec<RawToolCall> {
     let mut calls = Vec::new();
-    let mut current_name: Option<String> = None;
-    let mut current_id: Option<String> = None;
-    let mut current_args = String::new();
+    let mut current: Option<(String, Option<String>)> = None;
+    let mut arguments = String::new();
 
     for chunk in chunks {
         match chunk {
             Chunk::ToolCallStart { name, id } => {
                 // Flush previous tool call if any
-                if let Some(prev_name) = current_name.take() {
-                    let arguments = parse_arguments(&current_args);
-                    calls.push(ToolCall {
-                        name: prev_name,
-                        arguments,
-                        tool_call_id: current_id.take(),
-                    });
-                    current_args.clear();
+                if let Some((name, id)) = current.replace((name.clone(), id.clone())) {
+                    let arguments = std::mem::take(&mut arguments);
+                    calls.push(RawToolCall { name, id, arguments });
                 }
-                current_name = Some(name.clone());
-                current_id = id.clone();
             }
-            Chunk::ToolCallDelta { content } => {
-                current_args.push_str(content);
-            }
+            Chunk::ToolCallDelta { content } => arguments.push_str(content),
             _ => {}
         }
     }
     // Flush last tool call
-    if let Some(name) = current_name {
-        let arguments = parse_arguments(&current_args);
-        calls.push(ToolCall {
-            name,
-            arguments,
-            tool_call_id: current_id,
-        });
+    if let Some((name, id)) = current {
+        calls.push(RawToolCall { name, id, arguments });
     }
     calls
+}
+
+/// Assemble tool calls from a sequence of ToolCallStart/ToolCallDelta chunks.
+///
+/// Arguments that are not valid JSON become `null`, so use this to report
+/// calls, not to run them: `chain()` rejects such a call.
+pub fn collect_tool_calls(chunks: &[Chunk]) -> Vec<ToolCall> {
+    collect_raw_tool_calls(chunks)
+        .into_iter()
+        .map(|call| {
+            let arguments = call.parse_arguments().unwrap_or_default();
+            call.with_arguments(arguments)
+        })
+        .collect()
+}
+
+/// Like [`collect_tool_calls`], but fail if the arguments of any call are not
+/// valid JSON. The check is on the parse result because `null` is valid JSON
+/// that a model can send.
+pub(crate) fn try_collect_tool_calls(chunks: &[Chunk]) -> crate::Result<Vec<ToolCall>> {
+    collect_raw_tool_calls(chunks)
+        .into_iter()
+        .map(|call| match call.parse_arguments() {
+            Ok(arguments) => Ok(call.with_arguments(arguments)),
+            Err(e) => Err(LlmError::Provider(format!(
+                "the arguments of tool call \"{}\" are not valid JSON: {e}",
+                call.name
+            ))),
+        })
+        .collect()
 }
 
 /// Extract the last Usage chunk, if any.

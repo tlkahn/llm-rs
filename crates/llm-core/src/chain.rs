@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use crate::error::LlmError;
 use crate::provider::Provider;
 use crate::stream::{
-    Chunk, StopReason, collect_stop_reason, collect_text, collect_tool_calls, collect_usage,
+    Chunk, StopReason, collect_stop_reason, collect_text, collect_usage, try_collect_tool_calls,
 };
 use crate::types::{Message, Prompt, ToolCall, ToolResult, Usage};
 
@@ -163,6 +163,9 @@ impl ChainResult {
 /// - `chain_limit` iterations are reached
 /// - `budget` is exceeded (graceful stop after completing current iteration)
 ///
+/// Fails without running any tool of a reply if one of its tool calls has
+/// arguments that are not valid JSON.
+///
 /// `on_chunk` is called for every chunk from every iteration. The exception is
 /// a prompt with both a schema and tools: its text must be a single JSON
 /// document, so text that comes with tool calls, even one that was cut off, is
@@ -257,7 +260,8 @@ pub async fn chain(
             });
         }
 
-        let tool_calls = collect_tool_calls(&iteration_chunks);
+        // One malformed call fails the whole reply, before any tool runs.
+        let tool_calls = try_collect_tool_calls(&iteration_chunks)?;
         let usage = collect_usage(&iteration_chunks);
         let text = collect_text(&iteration_chunks);
 
@@ -1519,6 +1523,57 @@ mod tests {
                 Chunk::Done,
             ]
         );
+    }
+
+    // --- Malformed tool arguments ---
+
+    /// Counts how often a tool runs.
+    #[derive(Default)]
+    struct CountingExecutor(AtomicUsize);
+
+    #[cfg_attr(not(target_arch = "wasm32"), async_trait)]
+    #[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
+    impl ToolExecutor for CountingExecutor {
+        async fn execute(&self, call: &ToolCall) -> ToolResult {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            MockExecutor.execute(call).await
+        }
+    }
+
+    /// Run a chain on one complete reply. Returns the outcome and the number of
+    /// tool runs.
+    async fn run_counting_tools(reply: Vec<Chunk>) -> (crate::Result<ChainResult>, usize) {
+        let provider = MockProvider::new(vec![with_stop(reply, StopReason::ToolUse)]);
+        let executor = CountingExecutor::default();
+        let result = chain(
+            &provider, "mock-model", Prompt::new("Go").with_tools(vec![make_tool()]), None, false,
+            &executor, 1, &mut |_| {}, None, None, ParallelConfig::default(),
+        ).await;
+        (result, executor.0.into_inner())
+    }
+
+    #[tokio::test]
+    async fn chain_fails_on_malformed_tool_arguments() {
+        let (result, runs) =
+            run_counting_tools(tool_call_response("test_tool", "tc_1", "{\"lab")).await;
+        assert_eq!(runs, 0, "the tool ran");
+        let Err(LlmError::Provider(message)) = result else {
+            panic!("expected a provider error");
+        };
+        assert!(
+            message.starts_with("the arguments of tool call \"test_tool\" are not valid JSON: "),
+            "{message}"
+        );
+    }
+
+    #[tokio::test]
+    async fn one_malformed_call_stops_the_others() {
+        let mut reply = tool_call_response("test_tool", "tc_1", "{}");
+        reply.pop(); // `Done`
+        reply.extend(tool_call_response("test_tool", "tc_2", "{\"lab"));
+        let (result, runs) = run_counting_tools(reply).await;
+        assert_eq!(runs, 0, "a tool ran");
+        assert!(matches!(result, Err(LlmError::Provider(_))));
     }
 
     // --- Schema with tools ---
