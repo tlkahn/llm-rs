@@ -219,6 +219,8 @@ refresh-cache >/dev/null 2>&1 &
 
 Otherwise the process inherits both and keeps them open after the provider exits. llm-rs waits for stdout to close in both modes, and for stderr as well without `--stream`. It sets no time limit, so a background process that never ends makes llm-rs hang.
 
+With `--stream`, llm-rs closes its end of stderr once the reply is done. A background process that still writes to the inherited stderr then gets a broken pipe, which can end it.
+
 ---
 
 ## Complete Example: Shell Script Provider
