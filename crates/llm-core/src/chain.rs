@@ -113,6 +113,17 @@ pub enum ChainEvent {
     },
 }
 
+/// Why a chain with a schema stopped without an answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MissingAnswer {
+    /// The chain limit or the budget was reached during a tool turn.
+    StillCallingTools,
+    /// The token limit cut off the last reply.
+    CutOff,
+    /// The last reply had no text.
+    Empty,
+}
+
 /// Result of a chain loop execution.
 pub struct ChainResult {
     /// All chunks from all iterations.
@@ -128,10 +139,9 @@ pub struct ChainResult {
     pub messages: Vec<Message>,
     /// Why the final iteration stopped, if the provider reported it.
     pub stop_reason: Option<StopReason>,
-    /// Whether the prompt had a schema but the chain stopped without an
-    /// answer: the model was still calling tools, or the token limit cut off
-    /// its last reply. See [`ChainResult::ensure_answer`].
-    pub missing_answer: bool,
+    /// Set if the prompt had a schema but the chain stopped without an answer.
+    /// See [`ChainResult::ensure_answer`].
+    pub missing_answer: Option<MissingAnswer>,
 }
 
 impl ChainResult {
@@ -139,15 +149,15 @@ impl ChainResult {
     /// gave its answer. Callers with tools and a schema should check this
     /// before using the text.
     pub fn ensure_answer(&self) -> crate::Result<()> {
-        if !self.missing_answer {
-            return Ok(());
-        }
-        // Calls in a cut-off reply are dropped, so a chain that hit its limit or
-        // budget never ends with `MaxTokens`.
-        let cause = if self.stop_reason == Some(StopReason::MaxTokens) {
-            "the reply was cut off by the token limit (raise max_tokens)"
-        } else {
-            "the chain limit or budget was reached while the model was still calling tools"
+        let cause = match self.missing_answer {
+            None => return Ok(()),
+            Some(MissingAnswer::StillCallingTools) => {
+                "the chain limit or budget was reached while the model was still calling tools"
+            }
+            Some(MissingAnswer::CutOff) => {
+                "the reply was cut off by the token limit (raise max_tokens)"
+            }
+            Some(MissingAnswer::Empty) => "the model returned an empty reply",
         };
         Err(LlmError::Config(format!(
             "no answer matching the schema: {cause}"
@@ -169,8 +179,8 @@ impl ChainResult {
 /// `on_chunk` is called for every chunk from every iteration. The exception is
 /// a prompt with both a schema and tools: its text must be a single JSON
 /// document, so text that comes with tool calls and an answer that was cut off
-/// are left out of the output, and each iteration's chunks are passed on once
-/// it completes. The message history keeps all text.
+/// or is blank are left out of the output, and each iteration's chunks are
+/// passed on once it completes. The message history keeps all text.
 ///
 /// The chain accumulates a `Vec<Message>` across iterations so that each
 /// provider call sees the full conversation history (user, assistant+tools,
@@ -195,7 +205,9 @@ pub async fn chain(
     let mut cumulative_usage: Option<Usage> = None;
     let mut budget_exhausted = false;
     let mut stop_reason = None;
-    let mut missing_answer = initial_prompt.schema.is_some();
+    // Stays set if the loop ends on a tool turn.
+    let mut missing_answer =
+        initial_prompt.schema.is_some().then_some(MissingAnswer::StillCallingTools);
     // With a schema the output must be one JSON document, so remarks the model
     // makes before a tool call are kept out of it.
     let final_text_only = initial_prompt.schema.is_some() && !initial_prompt.tools.is_empty();
@@ -247,6 +259,7 @@ pub async fn chain(
         // invalid for the next request.
         stop_reason = collect_stop_reason(&iteration_chunks);
         let text = collect_text(&iteration_chunks);
+        let blank = text.trim().is_empty();
         // With a schema, the text before a cut-off call is a remark and not an
         // answer. Text without a call can hit the limit right after its closing
         // brace, so it only counts as cut off if it is not complete JSON.
@@ -278,7 +291,7 @@ pub async fn chain(
         // Whether the text is the answer is only known once the reply is
         // complete.
         if final_text_only {
-            if !tool_calls.is_empty() || answer_cut_off {
+            if !tool_calls.is_empty() || answer_cut_off || blank {
                 iteration_chunks.retain(|c| !matches!(c, Chunk::Text(_)));
             }
             iteration_chunks.iter().for_each(&mut *on_chunk);
@@ -299,7 +312,14 @@ pub async fn chain(
         messages.push(Message::assistant_with_tool_calls(&text, tool_calls.clone()));
 
         if tool_calls.is_empty() {
-            missing_answer &= answer_cut_off;
+            // A refusal is the model's final word, even without any text.
+            missing_answer = missing_answer.and(if answer_cut_off {
+                Some(MissingAnswer::CutOff)
+            } else if blank && stop_reason != Some(StopReason::Refusal) {
+                Some(MissingAnswer::Empty)
+            } else {
+                None
+            });
             break;
         }
 
@@ -1760,7 +1780,34 @@ mod tests {
         // Thinking can use up the whole limit.
         let responses = vec![with_stop(vec![Chunk::Done], StopReason::MaxTokens)];
         let (result, _) = run_with_tool(schema_prompt(), responses, 5, None).await;
-        assert!(matches!(result.ensure_answer(), Err(LlmError::Config(_))));
+        assert_eq!(
+            result.ensure_answer().err().map(|e| e.to_string()).as_deref(),
+            Some(
+                "config error: no answer matching the schema: the reply was cut off by \
+                 the token limit (raise max_tokens)"
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn chain_with_schema_omits_blank_answer() {
+        let responses = vec![text_then_tool_call("Let me check."), text_response(" \n")];
+        let (result, streamed) = run_with_tool(schema_prompt(), responses, 5, None).await;
+        assert_eq!(collect_text(&result.chunks), "");
+        assert_eq!(streamed, "");
+        assert_eq!(result.messages.last().unwrap().content, " \n");
+    }
+
+    #[tokio::test]
+    async fn ensure_answer_fails_when_the_answer_is_blank() {
+        let responses = vec![text_then_tool_call("Let me check."), text_response(" \n")];
+        let (result, _) = run_with_tool(schema_prompt(), responses, 5, None).await;
+        assert_eq!(
+            result.ensure_answer().err().map(|e| e.to_string()).as_deref(),
+            Some(
+                "config error: no answer matching the schema: the model returned an empty reply"
+            )
+        );
     }
 
     #[tokio::test]
@@ -1778,6 +1825,22 @@ mod tests {
         let (result, _) = run_with_tool(schema_prompt(), vec![refusal], 1, None).await;
         assert!(result.ensure_answer().is_ok());
         assert_eq!(collect_text(&result.chunks), "I can't.");
+    }
+
+    #[tokio::test]
+    async fn ensure_answer_passes_after_blank_refusal() {
+        let refusal = with_stop(vec![Chunk::Done], StopReason::Refusal);
+        let responses = vec![text_then_tool_call("Let me check."), refusal];
+        let (result, _) = run_with_tool(schema_prompt(), responses, 5, None).await;
+        assert!(result.ensure_answer().is_ok());
+    }
+
+    #[tokio::test]
+    async fn blank_reply_without_schema_passes() {
+        let responses = vec![text_then_tool_call("Let me check."), text_response(" \n")];
+        let (result, streamed) = run_with_tool(Prompt::new("Go"), responses, 5, None).await;
+        assert!(result.ensure_answer().is_ok());
+        assert_eq!(streamed, "Let me check. \n");
     }
 
     #[tokio::test]
