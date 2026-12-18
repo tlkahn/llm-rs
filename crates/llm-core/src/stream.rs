@@ -100,27 +100,23 @@ impl RawToolCall {
 }
 
 /// Assemble the tool calls in `chunks`, without parsing their arguments.
+/// Arguments before the first call belong to none and are left out.
 fn collect_raw_tool_calls(chunks: &[Chunk]) -> Vec<RawToolCall> {
-    let mut calls = Vec::new();
-    let mut current: Option<(String, Option<String>)> = None;
-    let mut arguments = String::new();
-
+    let mut calls: Vec<RawToolCall> = Vec::new();
     for chunk in chunks {
         match chunk {
-            Chunk::ToolCallStart { name, id } => {
-                // Flush previous tool call if any
-                if let Some((name, id)) = current.replace((name.clone(), id.clone())) {
-                    let arguments = std::mem::take(&mut arguments);
-                    calls.push(RawToolCall { name, id, arguments });
+            Chunk::ToolCallStart { name, id } => calls.push(RawToolCall {
+                name: name.clone(),
+                id: id.clone(),
+                arguments: String::new(),
+            }),
+            Chunk::ToolCallDelta { content } => {
+                if let Some(call) = calls.last_mut() {
+                    call.arguments.push_str(content);
                 }
             }
-            Chunk::ToolCallDelta { content } => arguments.push_str(content),
             _ => {}
         }
-    }
-    // Flush last tool call
-    if let Some((name, id)) = current {
-        calls.push(RawToolCall { name, id, arguments });
     }
     calls
 }
@@ -139,10 +135,19 @@ pub fn collect_tool_calls(chunks: &[Chunk]) -> Vec<ToolCall> {
         .collect()
 }
 
-/// Like [`collect_tool_calls`], but fail if the arguments of any call are not
-/// valid JSON. The check is on the parse result because `null` is valid JSON
+/// Like [`collect_tool_calls`], but fail if arguments come before any call, or
+/// if those of a call are not valid JSON. The check is on the parse result because `null` is valid JSON
 /// that a model can send.
 pub(crate) fn try_collect_tool_calls(chunks: &[Chunk]) -> crate::Result<Vec<ToolCall>> {
+    let stray_arguments = chunks
+        .iter()
+        .take_while(|c| !matches!(c, Chunk::ToolCallStart { .. }))
+        .any(|c| matches!(c, Chunk::ToolCallDelta { content } if !content.is_empty()));
+    if stray_arguments {
+        return Err(LlmError::Provider(
+            "received tool call arguments before the start of a call".into(),
+        ));
+    }
     collect_raw_tool_calls(chunks)
         .into_iter()
         .map(|call| match call.parse_arguments() {
@@ -315,6 +320,17 @@ mod tests {
         let calls = collect_tool_calls(&[start("tc_1"), start("tc_2"), Chunk::Done]);
         let arguments: Vec<_> = calls.iter().map(|c| c.arguments.clone()).collect();
         assert_eq!(arguments, [serde_json::json!({}), serde_json::json!({})]);
+    }
+
+    #[test]
+    fn collect_tool_calls_ignores_arguments_before_any_call() {
+        let chunks = vec![
+            Chunk::ToolCallDelta { content: "{\"label\":\"stray\"}".into() },
+            Chunk::ToolCallStart { name: "record".into(), id: None },
+        ];
+        let calls = collect_tool_calls(&chunks);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].arguments, serde_json::json!({}));
     }
 
     #[test]

@@ -1600,6 +1600,31 @@ mod tests {
         assert!(matches!(result, Err(LlmError::Provider(_))));
     }
 
+    /// Arguments, then a call that has none of its own.
+    fn arguments_before_call(arguments: &str) -> Vec<Chunk> {
+        let mut reply = tool_call_response("test_tool", "tc_1", "");
+        reply.insert(0, Chunk::ToolCallDelta { content: arguments.into() });
+        reply
+    }
+
+    #[tokio::test]
+    async fn chain_fails_on_arguments_before_any_call() {
+        let (result, runs) =
+            run_counting_tools(arguments_before_call("{\"label\":\"stray\"}")).await;
+        assert_eq!(runs, 0, "the tool ran");
+        assert_eq!(
+            result.err().map(|e| e.to_string()).as_deref(),
+            Some("provider error: received tool call arguments before the start of a call")
+        );
+    }
+
+    #[tokio::test]
+    async fn empty_arguments_before_a_call_are_ignored() {
+        let (result, runs) = run_counting_tools(arguments_before_call("")).await;
+        assert!(result.is_ok());
+        assert_eq!(runs, 1);
+    }
+
     // --- Schema with tools ---
 
     /// Text, then a tool call in the same reply. Uses 15 tokens.
