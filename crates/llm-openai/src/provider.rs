@@ -8,8 +8,8 @@ use reqwest::Client;
 use crate::messages::build_messages;
 use crate::sse::SseParser;
 use crate::types::{
-    ChatRequest, ChatResponse, ChatTool, ChatToolFunction, ErrorResponse, JsonSchemaFormat,
-    ResponseFormat, StreamOptions,
+    ChatRequest, ChatResponse, ChatTool, ChatToolFunction, DeltaToolCall, ErrorResponse,
+    JsonSchemaFormat, ResponseFormat, StreamOptions,
 };
 
 /// Listed models that cannot use tools over Chat Completions.
@@ -29,6 +29,70 @@ fn map_finish_reason(reason: &str) -> StopReason {
         "length" => StopReason::MaxTokens,
         "content_filter" => StopReason::Refusal,
         other => StopReason::Other(other.to_string()),
+    }
+}
+
+/// Tool calls of a streamed reply, in the order they started.
+///
+/// The API may interleave the arguments of several calls and tells them apart
+/// by index. `Chunk::ToolCallDelta` has no index and belongs to the latest
+/// start, so calls are passed on whole, once the reply is complete.
+#[derive(Default)]
+struct PendingCalls(Vec<PendingCall>);
+
+struct PendingCall {
+    index: u32,
+    id: Option<String>,
+    name: String,
+    arguments: String,
+}
+
+impl PendingCalls {
+    /// A delta with a name starts a call. Arguments belong to the latest call
+    /// with that index, because some servers send index 0 for every call.
+    /// Arguments that match no call are an error: dropping them could run a
+    /// tool with none.
+    fn add(&mut self, delta: &DeltaToolCall) -> Result<()> {
+        let Some(function) = &delta.function else {
+            return Ok(());
+        };
+        if let Some(name) = &function.name {
+            self.0.push(PendingCall {
+                index: delta.index,
+                id: delta.id.clone(),
+                name: name.clone(),
+                arguments: String::new(),
+            });
+        }
+        if let Some(arguments) = &function.arguments
+            && !arguments.is_empty()
+        {
+            let call = self
+                .0
+                .iter_mut()
+                .rfind(|call| call.index == delta.index)
+                .ok_or_else(|| {
+                    LlmError::Provider(format!(
+                        "received arguments for an unknown tool call (index {})",
+                        delta.index
+                    ))
+                })?;
+            call.arguments.push_str(arguments);
+        }
+        Ok(())
+    }
+
+    fn into_chunks(self) -> impl Iterator<Item = Chunk> {
+        self.0.into_iter().flat_map(|call| {
+            let start = Chunk::ToolCallStart {
+                name: call.name,
+                id: call.id,
+            };
+            let arguments = (!call.arguments.is_empty()).then_some(Chunk::ToolCallDelta {
+                content: call.arguments,
+            });
+            std::iter::once(start).chain(arguments)
+        })
     }
 }
 
@@ -238,6 +302,7 @@ impl Provider for OpenAiProvider {
                 let mut parser = SseParser::new();
                 let mut stop_reason = None;
                 let mut refused = false;
+                let mut calls = PendingCalls::default();
                 let mut byte_stream = std::pin::pin!(byte_stream);
                 while let Some(result) = byte_stream.next().await {
                     match result {
@@ -264,25 +329,10 @@ impl Provider for OpenAiProvider {
                                     }
                                     // Handle tool call deltas
                                     if let Some(tool_calls) = &choice.delta.tool_calls {
-                                        for tc in tool_calls {
-                                            if let Some(func) = &tc.function {
-                                                if let Some(name) = &func.name {
-                                                    let _ = tx
-                                                        .send(Ok(Chunk::ToolCallStart {
-                                                            name: name.clone(),
-                                                            id: tc.id.clone(),
-                                                        }))
-                                                        .await;
-                                                }
-                                                if let Some(args) = &func.arguments
-                                                    && !args.is_empty()
-                                                {
-                                                    let _ = tx
-                                                        .send(Ok(Chunk::ToolCallDelta {
-                                                            content: args.clone(),
-                                                        }))
-                                                        .await;
-                                                }
+                                        for delta in tool_calls {
+                                            if let Err(e) = calls.add(delta) {
+                                                let _ = tx.send(Err(e)).await;
+                                                return;
                                             }
                                         }
                                     }
@@ -314,6 +364,9 @@ impl Provider for OpenAiProvider {
                     );
                     let _ = tx.send(Err(error)).await;
                     return;
+                }
+                for chunk in calls.into_chunks() {
+                    let _ = tx.send(Ok(chunk)).await;
                 }
                 // A refusal still finishes with "stop", so it takes precedence.
                 if refused {
@@ -1372,11 +1425,99 @@ data: [DONE]\n\n";
         }]});
         let server = body_server(sse_body(&[(call, None)])).await;
         let items = stream_items(&server.uri()).await;
-        assert_eq!(items.len(), 2, "{items:?}");
-        assert!(matches!(&items[0], Ok(Chunk::ToolCallStart { .. })), "{items:?}");
+        assert_eq!(items.len(), 1, "{items:?}");
         assert_eq!(
-            items[1].as_ref().unwrap_err().to_string(),
+            items[0].as_ref().unwrap_err().to_string(),
             "provider error: the stream ended before the reply was complete"
+        );
+    }
+
+    /// The first delta of a call to `name`.
+    fn call_start(index: u32, id: &str, name: &str) -> (serde_json::Value, Option<&'static str>) {
+        let delta = serde_json::json!({"tool_calls": [{
+            "index": index, "id": id, "type": "function",
+            "function": {"name": name, "arguments": ""}
+        }]});
+        (delta, None)
+    }
+
+    /// A delta that only carries arguments.
+    fn call_args(index: u32, arguments: &str) -> (serde_json::Value, Option<&'static str>) {
+        let delta = serde_json::json!({"tool_calls": [{
+            "index": index, "function": {"arguments": arguments}
+        }]});
+        (delta, None)
+    }
+
+    /// Stream `deltas`, then a "tool_calls" finish, and return the tool calls.
+    async fn streamed_calls(deltas: &[(serde_json::Value, Option<&str>)]) -> Vec<llm_core::ToolCall> {
+        let mut deltas = deltas.to_vec();
+        deltas.push((serde_json::json!({}), Some("tool_calls")));
+        let server = delta_server(&deltas).await;
+        let chunks = run(&server, "gpt-6-luna", &Prompt::new("Hi"), true).await;
+        llm_core::collect_tool_calls(&chunks)
+    }
+
+    fn tool_call(id: &str, name: &str, arguments: serde_json::Value) -> llm_core::ToolCall {
+        llm_core::ToolCall {
+            name: name.into(),
+            arguments,
+            tool_call_id: Some(id.into()),
+        }
+    }
+
+    #[tokio::test]
+    async fn named_calls_sharing_an_index_stay_separate() {
+        // Some compatible servers send index 0 for every call.
+        let calls = streamed_calls(&[
+            call_start(0, "call_1", "first"),
+            call_args(0, r#"{"label":"A"}"#),
+            call_start(0, "call_2", "second"),
+            call_args(0, r#"{"label":"B"}"#),
+        ])
+        .await;
+        assert_eq!(
+            calls,
+            vec![
+                tool_call("call_1", "first", serde_json::json!({"label": "A"})),
+                tool_call("call_2", "second", serde_json::json!({"label": "B"})),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn interleaved_calls_keep_their_arguments() {
+        let calls = streamed_calls(&[
+            call_start(0, "call_1", "first"),
+            call_start(1, "call_2", "second"),
+            call_args(0, r#"{"label":"#),
+            call_args(1, r#"{"label":"#),
+            call_args(0, r#""A"}"#),
+            call_args(1, r#""B"}"#),
+        ])
+        .await;
+        assert_eq!(
+            calls,
+            vec![
+                tool_call("call_1", "first", serde_json::json!({"label": "A"})),
+                tool_call("call_2", "second", serde_json::json!({"label": "B"})),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn arguments_for_an_unknown_index_are_an_error() {
+        let server = delta_server(&[
+            call_start(0, "call_1", "first"),
+            call_args(1, r#"{"label":"A"}"#),
+            (serde_json::json!({}), Some("tool_calls")),
+        ])
+        .await;
+        let items = stream_items(&server.uri()).await;
+        assert_eq!(items.len(), 1, "{items:?}");
+        assert_eq!(
+            items[0].as_ref().unwrap_err().to_string(),
+            "provider error: received arguments for an unknown tool call (index 1)"
         );
     }
 

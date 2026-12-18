@@ -1807,6 +1807,63 @@ async fn completed_tool_call_without_arguments_runs_once() {
 }
 
 #[tokio::test]
+async fn interleaved_openai_tool_calls_keep_their_arguments() {
+    let server = MockServer::start().await;
+    let dir = TempDir::new().unwrap();
+    let record_file = dir.path().join("calls");
+
+    // Both calls start before either one gets its arguments.
+    let start = |index: u32, id: &str| {
+        serde_json::json!({"index": index, "id": id, "type": "function",
+            "function": {"name": "record", "arguments": ""}})
+    };
+    let args = |index: u32, arguments: &str| {
+        serde_json::json!({"index": index, "function": {"arguments": arguments}})
+    };
+    let event = |delta: serde_json::Value, finish_reason: Option<&str>| {
+        let data = serde_json::json!({"id": "1", "model": "gpt-4o-mini", "choices": [
+            {"index": 0, "delta": delta, "finish_reason": finish_reason}
+        ]});
+        format!("data: {data}\n\n")
+    };
+    let mut reply: String = [
+        start(0, "call_1"),
+        start(1, "call_2"),
+        args(0, r#"{"label":"A"}"#),
+        args(1, r#"{"label":"B"}"#),
+    ]
+    .into_iter()
+    .map(|call| event(serde_json::json!({"tool_calls": [call]}), None))
+    .collect();
+    reply += &event(serde_json::json!({}), Some("tool_calls"));
+    reply += "data: [DONE]\n\n";
+
+    Mock::given(method("POST"))
+        .and(match_path("/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(reply))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(match_path("/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(openai_streaming_body("Done.")))
+        .mount(&server)
+        .await;
+
+    let run = llm_with_dir(&dir)
+        .args(["prompt", "-n", "-m", "gpt-4o-mini", "-T", "record", "--sequential-tools", "Go"])
+        .env("PATH", path_with_fixtures())
+        .env("RECORD_FILE", &record_file)
+        .env("OPENAI_BASE_URL", server.uri())
+        .env("OPENAI_API_KEY", "sk-test")
+        .assert();
+
+    let calls = fs::read_to_string(&record_file).unwrap_or_default();
+    assert_eq!(calls, "{\"label\":\"A\"}\n{\"label\":\"B\"}\n");
+    run.success().stdout(predicate::str::contains("Done."));
+}
+
+#[tokio::test]
 async fn prompt_schema_fails_when_cut_off_mid_call() {
     let reply = anthropic_sse(&[
         serde_json::json!({"type": "content_block_start", "index": 0,
