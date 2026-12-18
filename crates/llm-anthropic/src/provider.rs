@@ -231,6 +231,7 @@ impl Provider for AnthropicProvider {
             let parse_future = async move {
                 let mut parser = SseParser::new();
                 let mut input_tokens: Option<u64> = None;
+                // Cleared by later content, which the stop reason cannot cover.
                 let mut stopped = false;
                 let mut byte_stream = std::pin::pin!(byte_stream);
 
@@ -248,6 +249,7 @@ impl Provider for AnthropicProvider {
                                     StreamEvent::ContentBlockStart {
                                         content_block, ..
                                     } => {
+                                        stopped = false;
                                         if content_block.block_type == "tool_use" {
                                             let name =
                                                 content_block.name.clone().unwrap_or_default();
@@ -260,6 +262,7 @@ impl Provider for AnthropicProvider {
                                         }
                                     }
                                     StreamEvent::ContentBlockDelta { delta, .. } => {
+                                        stopped = false;
                                         if delta.delta_type == "text_delta" {
                                             if let Some(text) = &delta.text
                                                 && !text.is_empty()
@@ -309,7 +312,8 @@ impl Provider for AnthropicProvider {
                         }
                     }
                 }
-                // The stop reason follows all content, so either one will do.
+                // A stop reason after all content is enough: some servers leave out
+                // `message_stop`.
                 let end = if stopped || parser.is_done() {
                     Ok(Chunk::Done)
                 } else {
@@ -957,24 +961,45 @@ data: {{\"type\":\"message_stop\"}}\n\n"
         assert_eq!(chunks.last(), Some(&Chunk::Done));
     }
 
-    #[tokio::test]
-    async fn blank_stop_reason_does_not_complete_the_stream() {
-        let server = body_server(sse_body(&[text_delta("Hel"), message_delta("")])).await;
-        let items: Vec<_> = make_provider(&server.uri())
+    /// Stream `events` without `message_stop` and expect the reply to be
+    /// incomplete. Returns the items before the error.
+    async fn assert_incomplete(events: &[serde_json::Value]) -> Vec<llm_core::Result<Chunk>> {
+        let server = body_server(sse_body(events)).await;
+        let mut items: Vec<_> = make_provider(&server.uri())
             .execute("claude-haiku-5-5", &Prompt::new("Hi"), Some("sk-test"), true)
             .await
             .unwrap()
             .collect()
             .await;
 
-        let last = items.last().unwrap().as_ref();
+        let last = items.pop().unwrap();
         assert_eq!(
-            last.err().map(|e| e.to_string()).as_deref(),
+            last.as_ref().err().map(|e| e.to_string()).as_deref(),
             Some("provider error: the stream ended before the reply was complete"),
-            "{items:?}"
+            "{items:?}, then {last:?}"
         );
+        items
+    }
+
+    #[tokio::test]
+    async fn blank_stop_reason_does_not_complete_the_stream() {
+        let items = assert_incomplete(&[text_delta("Hel"), message_delta("")]).await;
         let stops = items.iter().filter(|i| matches!(i, Ok(Chunk::Stop(_)))).count();
         assert_eq!(stops, 0, "{items:?}");
+    }
+
+    #[tokio::test]
+    async fn block_after_stop_reason_needs_a_new_end() {
+        let call = serde_json::json!({
+            "type": "tool_use", "id": "toolu_1", "name": "get_weather", "input": {}
+        });
+        assert_incomplete(&[message_delta("tool_use"), block_start(call)]).await;
+    }
+
+    #[tokio::test]
+    async fn delta_after_stop_reason_needs_a_new_end() {
+        let block = block_start(serde_json::json!({"type": "text", "text": ""}));
+        assert_incomplete(&[block, message_delta("end_turn"), text_delta("Half an ans")]).await;
     }
 
     /// A server that promises more than `body`, then closes the connection.

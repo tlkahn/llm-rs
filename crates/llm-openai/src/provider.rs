@@ -339,6 +339,8 @@ impl Provider for OpenAiProvider {
             let parse_future = async move {
                 let mut parser = SseParser::new();
                 let mut stop_reason = None;
+                // Cleared by later content, which the stop reason cannot cover.
+                let mut finished = false;
                 let mut refused = false;
                 let mut calls = PendingCalls::default();
                 let mut byte_stream = std::pin::pin!(byte_stream);
@@ -349,10 +351,14 @@ impl Provider for OpenAiProvider {
                             while let Some(event) = parser.next_event() {
                                 // Map StreamChunk → Chunk(s)
                                 for choice in &event.choices {
+                                    if choice.delta.has_content() {
+                                        finished = false;
+                                    }
                                     if let Some(reason) =
                                         choice.finish_reason.as_deref().and_then(map_finish_reason)
                                     {
                                         stop_reason = Some(reason);
+                                        finished = true;
                                     }
                                     if let Some(content) = &choice.delta.content
                                         && !content.is_empty()
@@ -394,8 +400,9 @@ impl Provider for OpenAiProvider {
                         }
                     }
                 }
-                // The finish reason follows all content, so either one will do.
-                if stop_reason.is_none() && !parser.is_done() {
+                // A finish reason after all content is enough: some servers leave
+                // out `[DONE]`.
+                if !finished && !parser.is_done() {
                     let error = LlmError::Provider(
                         "the stream ended before the reply was complete".into(),
                     );
@@ -1487,6 +1494,73 @@ data: [DONE]\n\n";
             items[0].as_ref().unwrap_err().to_string(),
             "provider error: the stream ended before the reply was complete"
         );
+    }
+
+    /// Stream `deltas` without `[DONE]` and expect the reply to be incomplete.
+    async fn assert_incomplete(deltas: &[(serde_json::Value, Option<&str>)]) {
+        let server = body_server(sse_body(deltas)).await;
+        let items = stream_items(&server.uri()).await;
+        assert_eq!(
+            items.last().unwrap().as_ref().err().map(|e| e.to_string()).as_deref(),
+            Some("provider error: the stream ended before the reply was complete"),
+            "{items:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn tool_call_after_finish_reason_needs_a_new_end() {
+        // Seen with LiteLLM.
+        assert_incomplete(&[
+            (serde_json::json!({}), Some("tool_calls")),
+            call_start(0, "call_1", "first"),
+        ])
+        .await;
+    }
+
+    #[tokio::test]
+    async fn text_after_finish_reason_needs_a_new_end() {
+        for field in ["content", "refusal"] {
+            assert_incomplete(&[
+                (serde_json::json!({}), Some("stop")),
+                (serde_json::json!({field: "Half an ans"}), None),
+            ])
+            .await;
+        }
+    }
+
+    #[tokio::test]
+    async fn early_length_reason_still_counts() {
+        // `chain()` drops the cut-off call only if it sees this reason.
+        let server = delta_server(&[
+            (serde_json::json!({}), Some("length")),
+            call_start(0, "call_1", "first"),
+        ])
+        .await;
+        let chunks = run(&server, "gpt-6-luna", &Prompt::new("Hi"), true).await;
+        assert_eq!(collect_stop_reason(&chunks), Some(StopReason::MaxTokens));
+    }
+
+    #[tokio::test]
+    async fn trailing_usage_keeps_the_stream_complete() {
+        let empty = serde_json::json!({"content": "", "refusal": null, "tool_calls": []});
+        let usage = serde_json::json!({"id": "1", "model": "gpt-6-luna", "choices": [],
+            "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}});
+        let body = sse_body(&[
+            (serde_json::json!({"content": "ok"}), None),
+            (serde_json::json!({}), Some("stop")),
+            (empty, None),
+        ]) + &format!("data: {usage}\n\n");
+        let server = body_server(body).await;
+        let chunks = run(&server, "gpt-6-luna", &Prompt::new("Hi"), true).await;
+        assert_eq!(chunks.last(), Some(&Chunk::Done));
+    }
+
+    #[tokio::test]
+    async fn finish_reason_with_the_last_content_is_complete() {
+        let deltas = [(serde_json::json!({"content": "ok"}), Some("stop"))];
+        let server = body_server(sse_body(&deltas)).await;
+        let chunks = run(&server, "gpt-6-luna", &Prompt::new("Hi"), true).await;
+        assert_eq!(chunks.last(), Some(&Chunk::Done));
     }
 
     #[tokio::test]
