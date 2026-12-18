@@ -129,7 +129,8 @@ pub struct ChainResult {
     /// Why the final iteration stopped, if the provider reported it.
     pub stop_reason: Option<StopReason>,
     /// Whether the prompt had a schema but the chain stopped before a reply
-    /// without tool calls. See [`ChainResult::ensure_answer`].
+    /// without tool calls. A call that was cut off counts as one. See
+    /// [`ChainResult::ensure_answer`].
     pub missing_answer: bool,
 }
 
@@ -138,14 +139,19 @@ impl ChainResult {
     /// gave its answer. Callers with tools and a schema should check this
     /// before using the text.
     pub fn ensure_answer(&self) -> crate::Result<()> {
-        if self.missing_answer {
-            return Err(LlmError::Config(
-                "no answer matching the schema: the chain limit or budget was reached \
-                 while the model was still calling tools"
-                    .into(),
-            ));
+        if !self.missing_answer {
+            return Ok(());
         }
-        Ok(())
+        // Calls in a cut-off reply are dropped, so a chain that hit its limit or
+        // budget never ends with `MaxTokens`.
+        let cause = if self.stop_reason == Some(StopReason::MaxTokens) {
+            "the reply was cut off by the token limit during a tool call (raise max_tokens)"
+        } else {
+            "the chain limit or budget was reached while the model was still calling tools"
+        };
+        Err(LlmError::Config(format!(
+            "no answer matching the schema: {cause}"
+        )))
     }
 }
 
@@ -159,9 +165,9 @@ impl ChainResult {
 ///
 /// `on_chunk` is called for every chunk from every iteration. The exception is
 /// a prompt with both a schema and tools: its text must be a single JSON
-/// document, so text that comes with tool calls is left out of the output, and
-/// each iteration's chunks are passed on once it completes. The message history
-/// keeps all text.
+/// document, so text that comes with tool calls, even one that was cut off, is
+/// left out of the output, and each iteration's chunks are passed on once it
+/// completes. The message history keeps all text.
 ///
 /// The chain accumulates a `Vec<Message>` across iterations so that each
 /// provider call sees the full conversation history (user, assistant+tools,
@@ -237,6 +243,11 @@ pub async fn chain(
         // must not run, and keeping them without results would make the history
         // invalid for the next request.
         stop_reason = collect_stop_reason(&iteration_chunks);
+        // The text before a cut-off call is still a remark, not an answer.
+        let cut_off_call = stop_reason == Some(StopReason::MaxTokens)
+            && iteration_chunks
+                .iter()
+                .any(|c| matches!(c, Chunk::ToolCallStart { .. }));
         if matches!(
             stop_reason,
             Some(StopReason::MaxTokens | StopReason::Refusal)
@@ -259,7 +270,7 @@ pub async fn chain(
 
         // Whether the text is a remark is only known once the reply is complete.
         if final_text_only {
-            if !tool_calls.is_empty() {
+            if !tool_calls.is_empty() || cut_off_call {
                 iteration_chunks.retain(|c| !matches!(c, Chunk::Text(_)));
             }
             iteration_chunks.iter().for_each(&mut *on_chunk);
@@ -280,7 +291,7 @@ pub async fn chain(
         messages.push(Message::assistant_with_tool_calls(&text, tool_calls.clone()));
 
         if tool_calls.is_empty() {
-            missing_answer = false;
+            missing_answer &= cut_off_call;
             break;
         }
 
@@ -1620,6 +1631,42 @@ mod tests {
         let responses = vec![text_then_tool_call("Let me check.")];
         let (result, _) = run_with_tool(Prompt::new("Go"), responses, 1, None).await;
         assert!(result.ensure_answer().is_ok());
+    }
+
+    /// Text and a partial tool call, cut off by the token limit.
+    fn cut_off_call(text: &str) -> Vec<Chunk> {
+        with_stop(text_then_tool_call(text), StopReason::MaxTokens)
+    }
+
+    #[tokio::test]
+    async fn chain_with_schema_omits_text_of_cut_off_tool_call() {
+        let responses = vec![cut_off_call("Let me check.")];
+        let (result, streamed) = run_with_tool(schema_prompt(), responses, 5, None).await;
+        assert_eq!(collect_text(&result.chunks), "");
+        assert_eq!(streamed, "");
+        assert_eq!(result.messages[1].content, "Let me check.");
+    }
+
+    #[tokio::test]
+    async fn ensure_answer_fails_when_cut_off_mid_call() {
+        let responses = vec![cut_off_call("Let me check.")];
+        let (result, _) = run_with_tool(schema_prompt(), responses, 5, None).await;
+        assert_eq!(
+            result.ensure_answer().err().map(|e| e.to_string()).as_deref(),
+            Some(
+                "config error: no answer matching the schema: the reply was cut off by \
+                 the token limit during a tool call (raise max_tokens)"
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn cut_off_call_without_schema_keeps_its_text() {
+        let responses = vec![cut_off_call("Let me check.")];
+        let (result, streamed) = run_with_tool(Prompt::new("Go"), responses, 5, None).await;
+        assert!(result.ensure_answer().is_ok());
+        assert_eq!(collect_text(&result.chunks), "Let me check.");
+        assert_eq!(streamed, "Let me check.");
     }
 
     #[tokio::test]

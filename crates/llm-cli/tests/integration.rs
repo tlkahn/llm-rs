@@ -1750,7 +1750,10 @@ fn record_call_start() -> serde_json::Value {
 /// Stream `first_reply`, then a final text reply to any later request, while
 /// the `record` tool is available. Returns the run and the arguments of each
 /// tool call, one line per call.
-async fn stream_with_record_tool(first_reply: String) -> (assert_cmd::assert::Assert, String) {
+async fn stream_with_record_tool(
+    first_reply: String,
+    extra_args: &[&str],
+) -> (assert_cmd::assert::Assert, String) {
     let server = MockServer::start().await;
     let dir = TempDir::new().unwrap();
     let record_file = dir.path().join("calls");
@@ -1769,6 +1772,7 @@ async fn stream_with_record_tool(first_reply: String) -> (assert_cmd::assert::As
 
     let assert = llm_with_dir(&dir)
         .args(["prompt", "-n", "-m", "claude-haiku-5-5", "-T", "record", "Go"])
+        .args(extra_args)
         .env("PATH", path_with_fixtures())
         .env("RECORD_FILE", &record_file)
         .env("ANTHROPIC_BASE_URL", server.uri())
@@ -1779,7 +1783,7 @@ async fn stream_with_record_tool(first_reply: String) -> (assert_cmd::assert::As
 
 #[tokio::test]
 async fn truncated_stream_does_not_run_the_tool() {
-    let (run, calls) = stream_with_record_tool(anthropic_sse(&[record_call_start()])).await;
+    let (run, calls) = stream_with_record_tool(anthropic_sse(&[record_call_start()]), &[]).await;
     assert_eq!(calls, "", "the tool ran");
     run.code(3)
         .stderr(predicate::str::contains("the stream ended before the reply was complete"));
@@ -1797,9 +1801,34 @@ async fn completed_tool_call_without_arguments_runs_once() {
         }),
         serde_json::json!({"type": "message_stop"}),
     ]);
-    let (run, calls) = stream_with_record_tool(reply).await;
+    let (run, calls) = stream_with_record_tool(reply, &[]).await;
     run.success().stdout(predicate::str::contains("Done."));
     assert_eq!(calls, "{}\n");
+}
+
+#[tokio::test]
+async fn prompt_schema_fails_when_cut_off_mid_call() {
+    let reply = anthropic_sse(&[
+        serde_json::json!({"type": "content_block_start", "index": 0,
+            "content_block": {"type": "text", "text": ""}}),
+        serde_json::json!({"type": "content_block_delta", "index": 0,
+            "delta": {"type": "text_delta", "text": "Let me check."}}),
+        serde_json::json!({"type": "content_block_stop", "index": 0}),
+        record_call_start(),
+        serde_json::json!({"type": "content_block_delta", "index": 0,
+            "delta": {"type": "input_json_delta", "partial_json": "{\"lab"}}),
+        serde_json::json!({
+            "type": "message_delta",
+            "delta": {"stop_reason": "max_tokens"},
+            "usage": {"output_tokens": 5}
+        }),
+        serde_json::json!({"type": "message_stop"}),
+    ]);
+    let (run, calls) = stream_with_record_tool(reply, &["--schema", "label str"]).await;
+    assert_eq!(calls, "", "the tool ran");
+    run.code(2)
+        .stdout("")
+        .stderr(predicate::str::contains("raise max_tokens"));
 }
 
 #[test]
