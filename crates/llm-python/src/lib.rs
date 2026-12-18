@@ -879,4 +879,15 @@ mod tests {
             Some("config error: some-model rejected")
         );
     }
+
+    #[test]
+    fn client_retry_forwards_default_attachment_types() {
+        let client = client("gpt-4o-mini");
+        let retry = RetryProvider::new(client.provider.as_ref(), RetryConfig::default());
+
+        assert_eq!(
+            retry.default_attachment_types(),
+            llm_core::types::DEFAULT_IMAGE_MIME_TYPES
+        );
+    }
 }

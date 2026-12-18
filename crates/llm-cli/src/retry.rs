@@ -34,6 +34,10 @@ impl Provider for RetryProvider<'_> {
         self.inner.key_env_var()
     }
 
+    fn default_attachment_types(&self) -> &'static [&'static str] {
+        self.inner.default_attachment_types()
+    }
+
     fn validate(&self, model: &str, prompt: &Prompt) -> Result<()> {
         self.inner.validate(model, prompt)
     }
@@ -367,6 +371,22 @@ mod tests {
         assert_eq!(
             result.err().map(|e| e.to_string()).as_deref(),
             Some("config error: some-model rejected")
+        );
+    }
+
+    #[cfg(feature = "openai")]
+    #[test]
+    fn retry_provider_forwards_default_attachment_types() {
+        let inner = llm_openai::provider::OpenAiProvider::new("http://unused");
+        let retry = RetryProvider::new(&inner, RetryConfig::default());
+
+        assert_eq!(
+            retry.default_attachment_types(),
+            inner.default_attachment_types()
+        );
+        assert_eq!(
+            retry.default_attachment_types(),
+            llm_core::types::DEFAULT_IMAGE_MIME_TYPES
         );
     }
 }

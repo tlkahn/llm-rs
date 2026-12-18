@@ -945,4 +945,15 @@ mod tests {
             Some("config error: some-model rejected")
         );
     }
+
+    #[wasm_bindgen_test]
+    fn client_retry_forwards_default_attachment_types() {
+        let client = LlmClient::new("key", "gpt-4o-mini");
+        let retry = RetryProvider::new(client.inner.provider.as_ref(), RetryConfig::default());
+
+        assert_eq!(
+            retry.default_attachment_types(),
+            llm_core::types::DEFAULT_IMAGE_MIME_TYPES
+        );
+    }
 }
