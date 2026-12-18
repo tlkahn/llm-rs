@@ -2003,6 +2003,84 @@ async fn tool_that_was_not_selected_does_not_run() {
     assert!(content.contains("unknown tool: record"), "{content}");
 }
 
+/// Run a command that uses the `record` tool. The first OpenAI reply calls it,
+/// and every later request gets `later_reply`.
+async fn run_with_failing_later_reply(
+    dir: &TempDir,
+    args: &[&str],
+    stdin: &str,
+    later_reply: ResponseTemplate,
+) -> assert_cmd::assert::Assert {
+    let server = MockServer::start().await;
+    let call = openai_tool_call_stream(&[openai_record_call(0, "call_1", r#"{"label":"A"}"#)]);
+    for (reply, times) in [
+        (ResponseTemplate::new(200).set_body_string(call), 1),
+        (later_reply, u64::MAX),
+    ] {
+        Mock::given(method("POST"))
+            .and(match_path("/v1/chat/completions"))
+            .respond_with(reply)
+            .up_to_n_times(times)
+            .mount(&server)
+            .await;
+    }
+    llm_with_dir(dir)
+        .args(args)
+        .write_stdin(stdin.to_string())
+        .env("PATH", path_with_fixtures())
+        .env("RECORD_FILE", dir.path().join("calls"))
+        .env("OPENAI_BASE_URL", server.uri())
+        .env("OPENAI_API_KEY", "sk-test")
+        .assert()
+}
+
+/// The log holds the first call and its result, and nothing of the reply that
+/// failed.
+fn assert_first_call_is_logged(dir: &TempDir) {
+    let record = logged_response(dir);
+    let calls = record["tool_calls"].as_array().unwrap();
+    assert_eq!(calls.len(), 1, "{record}");
+    assert_eq!(calls[0]["arguments"], serde_json::json!({"label": "A"}));
+    assert_eq!(record["tool_results"].as_array().map(Vec::len), Some(1));
+}
+
+#[tokio::test]
+async fn failed_later_reply_keeps_the_tool_log() {
+    let malformed = openai_tool_call_stream(&[openai_record_call(0, "call_2", r#"{"lab"#)]);
+    for later_reply in [
+        ResponseTemplate::new(500),
+        ResponseTemplate::new(200).set_body_string(malformed),
+    ] {
+        let dir = TempDir::new().unwrap();
+        let args = ["prompt", "-m", "gpt-4o-mini", "-T", "record", "Go"];
+        run_with_failing_later_reply(&dir, &args, "", later_reply).await.code(3);
+        assert_first_call_is_logged(&dir);
+    }
+}
+
+#[tokio::test]
+async fn agent_run_keeps_the_tool_log_when_a_later_reply_fails() {
+    let dir = TempDir::new().unwrap();
+    let agents_dir = dir.path().join("agents");
+    fs::create_dir_all(&agents_dir).unwrap();
+    fs::write(
+        agents_dir.join("recorder.toml"),
+        "model = \"gpt-4o-mini\"\ntools = [\"record\"]\n",
+    )
+    .unwrap();
+    let args = ["agent", "run", "recorder", "Go"];
+    run_with_failing_later_reply(&dir, &args, "", ResponseTemplate::new(500)).await.code(3);
+    assert_first_call_is_logged(&dir);
+}
+
+#[tokio::test]
+async fn chat_keeps_the_tool_log_when_a_later_reply_fails() {
+    let dir = TempDir::new().unwrap();
+    let args = ["chat", "-m", "gpt-4o-mini", "-T", "record"];
+    run_with_failing_later_reply(&dir, &args, "Go\n", ResponseTemplate::new(500)).await.code(3);
+    assert_first_call_is_logged(&dir);
+}
+
 #[tokio::test]
 async fn prompt_schema_fails_when_cut_off_mid_call() {
     let reply = anthropic_sse(&[

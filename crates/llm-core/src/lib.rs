@@ -17,7 +17,7 @@ pub use agent::{
     resolve_agent_tools,
 };
 pub use attachment::{ResolvedAttachment, ResolvedImageBlock, resolve_attachments, resolve_prompt_paths, resolve_to_base64};
-pub use chain::{ChainEvent, ChainResult, MissingAnswer, ParallelConfig, ToolExecutor, chain};
+pub use chain::{ChainError, ChainEvent, ChainResult, MissingAnswer, ParallelConfig, ToolExecutor, chain};
 pub use config::{Config, KeyStore, Paths, parse_option_value, resolve_key};
 pub use error::{LlmError, Result};
 pub use retry::RetryConfig;

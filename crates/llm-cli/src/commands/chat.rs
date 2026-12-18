@@ -191,7 +191,7 @@ pub async fn run(args: &ChatArgs) -> llm_core::Result<()> {
 
         let start = std::time::Instant::now();
 
-        let (chunks, chain_tool_results, turn_total_usage) = if !tools.is_empty() {
+        let (chunks, chain_tool_results, turn_total_usage, failure) = if !tools.is_empty() {
             let mut stdout = std::io::stdout().lock();
 
             let verbose = args.verbose;
@@ -205,7 +205,7 @@ pub async fn run(args: &ChatArgs) -> llm_core::Result<()> {
                 None
             };
 
-            let result = llm_core::chain(
+            let outcome = llm_core::chain(
                 provider,
                 &model_id,
                 prompt,
@@ -223,8 +223,9 @@ pub async fn run(args: &ChatArgs) -> llm_core::Result<()> {
                 None,
                 parallel_config.clone(),
             )
-            .await?;
-            (result.chunks, result.tool_results, result.total_usage)
+            .await;
+            let (result, failure) = llm_core::ChainError::split(outcome)?;
+            (result.chunks, result.tool_results, result.total_usage, failure)
         } else {
             let response_stream = provider
                 .execute(&model_id, &prompt, key.as_deref(), true)
@@ -243,7 +244,7 @@ pub async fn run(args: &ChatArgs) -> llm_core::Result<()> {
                 chunks.push(chunk);
             }
             let usage_data = collect_usage(&chunks);
-            (chunks, Vec::new(), usage_data)
+            (chunks, Vec::new(), usage_data, None)
         };
 
         let duration_ms = start.elapsed().as_millis() as u64;
@@ -297,6 +298,11 @@ pub async fn run(args: &ChatArgs) -> llm_core::Result<()> {
                 Ok(cid) => conversation_id = Some(cid),
                 Err(e) => eprintln!("Warning: failed to log: {e}"),
             }
+        }
+
+        // Returned after logging, because tools may have run.
+        if let Some(error) = failure {
+            return Err(error);
         }
     }
 

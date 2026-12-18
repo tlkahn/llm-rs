@@ -149,6 +149,7 @@ pub enum MissingAnswer {
 }
 
 /// Result of a chain loop execution.
+#[derive(Debug)]
 pub struct ChainResult {
     /// All chunks from all iterations.
     pub chunks: Vec<Chunk>,
@@ -200,6 +201,48 @@ impl ChainResult {
     }
 }
 
+/// Why a chain failed, and what it had done by then.
+#[derive(Debug)]
+pub struct ChainError {
+    pub source: LlmError,
+    /// The completed iterations, if any of them ran tools.
+    pub completed: Option<Box<ChainResult>>,
+}
+
+impl ChainError {
+    /// Split the outcome of a chain into the work to log and the error to
+    /// return after that, because tools may have run before the failure. A
+    /// missing answer counts as an error. See [`ChainResult::ensure_answer`].
+    ///
+    /// Returns the error directly if there is nothing to log.
+    pub fn split(
+        outcome: Result<ChainResult, ChainError>,
+    ) -> crate::Result<(ChainResult, Option<LlmError>)> {
+        match outcome {
+            Ok(result) => {
+                let failure = result.ensure_answer().err();
+                Ok((result, failure))
+            }
+            Err(ChainError { source, completed: Some(result) }) => Ok((*result, Some(source))),
+            Err(ChainError { source, completed: None }) => Err(source),
+        }
+    }
+}
+
+impl std::fmt::Display for ChainError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.source.fmt(f)
+    }
+}
+
+impl std::error::Error for ChainError {}
+
+impl From<ChainError> for LlmError {
+    fn from(error: ChainError) -> Self {
+        error.source
+    }
+}
+
 /// Run a chain loop: execute -> collect tool calls -> execute tools -> repeat.
 ///
 /// Stops when:
@@ -209,7 +252,8 @@ impl ChainResult {
 /// - `budget` is exceeded (graceful stop after completing current iteration)
 ///
 /// Fails without running any tool of a reply if one of its tool calls has
-/// arguments that are not valid JSON.
+/// arguments that are not valid JSON. If a later iteration fails, the error
+/// holds the completed ones. Callers that log should use [`ChainError::split`].
 ///
 /// `on_chunk` is called for every chunk from every iteration. The exception is
 /// a prompt with both a schema and tools: its text must be a single JSON
@@ -233,40 +277,74 @@ pub async fn chain(
     on_event: Option<&mut dyn FnMut(&ChainEvent)>,
     budget: Option<u64>,
     parallel: ParallelConfig,
-) -> crate::Result<ChainResult> {
-    let mut all_chunks = Vec::new();
-    let mut all_tool_results = Vec::new();
-    let mut on_event = on_event;
-    let mut cumulative_usage: Option<Usage> = None;
-    let mut budget_exhausted = false;
-    let mut stop_reason = None;
-    // Stays set if the loop ends on a tool turn.
-    let mut missing_answer =
-        initial_prompt.schema.is_some().then_some(MissingAnswer::StillCallingTools);
-    // With a schema the output must be one JSON document, so remarks the model
-    // makes before a tool call are kept out of it.
-    let final_text_only = initial_prompt.schema.is_some() && !initial_prompt.tools.is_empty();
-
-    // Seed messages from initial prompt
-    let mut messages: Vec<Message> = if initial_prompt.messages.is_empty() {
+) -> Result<ChainResult, ChainError> {
+    let messages = if initial_prompt.messages.is_empty() {
         vec![Message::user(&initial_prompt.text)]
     } else {
         initial_prompt.messages.clone()
     };
+    let mut result = ChainResult {
+        chunks: Vec::new(),
+        tool_results: Vec::new(),
+        total_usage: None,
+        budget_exhausted: false,
+        messages,
+        stop_reason: None,
+        // Stays set if the loop ends on a tool turn.
+        missing_answer: initial_prompt
+            .schema
+            .is_some()
+            .then_some(MissingAnswer::StillCallingTools),
+    };
+    let outcome = run_iterations(
+        &mut result, provider, model, &initial_prompt, key, stream, executor, chain_limit,
+        on_chunk, on_event, budget, parallel,
+    )
+    .await;
+    match outcome {
+        Ok(()) => Ok(result),
+        Err(source) => {
+            let ran_tools = !result.tool_results.is_empty();
+            let completed = ran_tools.then(|| Box::new(result));
+            Err(ChainError { source, completed })
+        }
+    }
+}
+
+/// The loop of [`chain`]. `result` holds the state, and changes only once an
+/// iteration is complete.
+#[allow(clippy::too_many_arguments)]
+async fn run_iterations(
+    result: &mut ChainResult,
+    provider: &dyn Provider,
+    model: &str,
+    initial_prompt: &Prompt,
+    key: Option<&str>,
+    stream: bool,
+    executor: &dyn ToolExecutor,
+    chain_limit: usize,
+    on_chunk: &mut dyn FnMut(&Chunk),
+    mut on_event: Option<&mut dyn FnMut(&ChainEvent)>,
+    budget: Option<u64>,
+    parallel: ParallelConfig,
+) -> crate::Result<()> {
+    // With a schema the output must be one JSON document, so remarks the model
+    // makes before a tool call are kept out of it.
+    let final_text_only = initial_prompt.schema.is_some() && !initial_prompt.tools.is_empty();
 
     for iteration in 1..=chain_limit {
         if let Some(cb) = &mut on_event {
             cb(&ChainEvent::IterationStart {
                 iteration,
                 limit: chain_limit,
-                messages: messages.clone(),
+                messages: result.messages.clone(),
             });
         }
 
         // Build prompt with accumulated messages + preserved metadata
         let mut prompt = Prompt::new(&initial_prompt.text)
             .with_tools(initial_prompt.tools.clone())
-            .with_messages(messages.clone())
+            .with_messages(result.messages.clone())
             .with_attachments(initial_prompt.attachments.clone());
         prompt.options = initial_prompt.options.clone();
         if let Some(system) = &initial_prompt.system {
@@ -281,15 +359,15 @@ pub async fn chain(
         let mut iteration_chunks = Vec::new();
         let mut pinned = std::pin::pin!(response_stream);
 
-        while let Some(result) = pinned.next().await {
-            let chunk = result?;
+        while let Some(chunk) = pinned.next().await {
+            let chunk = chunk?;
             if !final_text_only {
                 on_chunk(&chunk);
             }
             iteration_chunks.push(chunk);
         }
 
-        stop_reason = collect_stop_reason(&iteration_chunks);
+        let stop_reason = collect_stop_reason(&iteration_chunks);
         let text = collect_text(&iteration_chunks);
         // What keeps the text from being an answer, if this is the final turn of
         // a schema prompt. The text before a cut-off call is a remark. Text
@@ -322,8 +400,9 @@ pub async fn chain(
         let tool_calls = try_collect_tool_calls(&iteration_chunks)?;
         let usage = collect_usage(&iteration_chunks);
 
+        result.stop_reason = stop_reason;
         // Accumulate usage
-        cumulative_usage = match (&cumulative_usage, &usage) {
+        result.total_usage = match (&result.total_usage, &usage) {
             (Some(cum), Some(iter_usage)) => Some(cum.add(iter_usage)),
             (None, Some(iter_usage)) => Some(iter_usage.clone()),
             (cum, None) => cum.clone(),
@@ -342,26 +421,26 @@ pub async fn chain(
             cb(&ChainEvent::IterationEnd {
                 iteration,
                 usage: usage.clone(),
-                cumulative_usage: cumulative_usage.clone(),
+                cumulative_usage: result.total_usage.clone(),
                 tool_calls: tool_calls.clone(),
             });
         }
 
-        all_chunks.extend(iteration_chunks);
+        result.chunks.extend(iteration_chunks);
 
         // Append assistant message to history
-        messages.push(Message::assistant_with_tool_calls(&text, tool_calls.clone()));
+        result.messages.push(Message::assistant_with_tool_calls(&text, tool_calls.clone()));
 
         if tool_calls.is_empty() {
-            missing_answer = missing_answer.and(answer_problem);
+            result.missing_answer = result.missing_answer.and(answer_problem);
             break;
         }
 
         // Check budget after completing the iteration
-        if let (Some(b), Some(cum)) = (budget, &cumulative_usage)
+        if let (Some(b), Some(cum)) = (budget, &result.total_usage)
             && cum.total() >= b
         {
-            budget_exhausted = true;
+            result.budget_exhausted = true;
             if let Some(cb) = &mut on_event {
                 cb(&ChainEvent::BudgetExhausted {
                     cumulative_usage: cum.clone(),
@@ -374,21 +453,13 @@ pub async fn chain(
         // Execute tool calls (parallel by default, order-preserving).
         let tool_results = dispatch_tools(executor, &initial_prompt.tools, &tool_calls, &parallel).await;
 
-        all_tool_results.extend(tool_results.clone());
+        result.tool_results.extend(tool_results.clone());
 
         // Append tool results to history
-        messages.push(Message::tool_results(tool_results));
+        result.messages.push(Message::tool_results(tool_results));
     }
 
-    Ok(ChainResult {
-        chunks: all_chunks,
-        tool_results: all_tool_results,
-        total_usage: cumulative_usage,
-        budget_exhausted,
-        messages,
-        stop_reason,
-        missing_answer,
-    })
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1607,7 +1678,7 @@ mod tests {
             &provider, "mock-model", Prompt::new("Go").with_tools(vec![make_tool()]), None, false,
             &executor, 1, &mut |_| {}, None, None, ParallelConfig::default(),
         ).await;
-        (result, executor.0.into_inner())
+        (result.map_err(LlmError::from), executor.0.into_inner())
     }
 
     #[tokio::test]
@@ -1678,6 +1749,35 @@ mod tests {
         let results = result.unwrap().tool_results;
         let errors: Vec<_> = results.iter().map(|r| r.error.as_deref()).collect();
         assert_eq!(errors, [Some("unknown tool: other"), None]);
+    }
+
+    /// Run a chain whose replies are `replies` and expect it to fail.
+    async fn failed_chain(replies: Vec<Vec<Chunk>>) -> ChainError {
+        chain(
+            &MockProvider::new(replies), "mock-model",
+            Prompt::new("Go").with_tools(vec![make_tool()]), None, false,
+            &MockExecutor, 5, &mut |_| {}, None, None, ParallelConfig::default(),
+        ).await.unwrap_err()
+    }
+
+    #[tokio::test]
+    async fn chain_error_keeps_completed_iterations() {
+        let error = failed_chain(vec![
+            tool_call_response("test_tool", "tc_1", "{}"),
+            tool_call_response("test_tool", "tc_2", "{\"lab"),
+        ])
+        .await;
+        assert!(matches!(error.source, LlmError::Provider(_)));
+        let completed = error.completed.expect("the first iteration is lost");
+        assert_eq!(completed.tool_results.len(), 1);
+        assert_eq!(crate::stream::collect_tool_calls(&completed.chunks).len(), 1);
+        assert_eq!(completed.messages.last().unwrap().role, Role::Tool);
+    }
+
+    #[tokio::test]
+    async fn chain_error_without_tool_runs_keeps_nothing() {
+        let error = failed_chain(vec![tool_call_response("test_tool", "tc_1", "{\"lab")]).await;
+        assert!(error.completed.is_none());
     }
 
     // --- Schema with tools ---

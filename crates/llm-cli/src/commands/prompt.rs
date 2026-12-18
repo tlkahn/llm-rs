@@ -265,7 +265,7 @@ pub async fn run(args: &PromptArgs) -> llm_core::Result<()> {
         max_concurrent: args.max_parallel_tools,
     };
 
-    let (response_text, chunks, chain_tool_results, chain_total_usage, answer) = if !args.tool.is_empty() {
+    let (response_text, chunks, chain_tool_results, chain_total_usage, failure) = if !args.tool.is_empty() {
         // Tool chain mode — verbose > 0 implies tools-debug
         let debug = args.tools_debug || args.verbose > 0;
         let mut executor = CliToolExecutor::new(debug, args.tools_approve);
@@ -286,7 +286,7 @@ pub async fn run(args: &PromptArgs) -> llm_core::Result<()> {
             None
         };
 
-        let result = llm_core::chain(
+        let outcome = llm_core::chain(
             provider,
             &model_id,
             prompt,
@@ -306,9 +306,9 @@ pub async fn run(args: &PromptArgs) -> llm_core::Result<()> {
             None,
             parallel_config.clone(),
         )
-        .await?;
-        let answer = result.ensure_answer();
-        (result.reply_text(), result.chunks, result.tool_results, result.total_usage, answer)
+        .await;
+        let (result, failure) = llm_core::ChainError::split(outcome)?;
+        (result.reply_text(), result.chunks, result.tool_results, result.total_usage, failure)
     } else {
         // Normal mode (no tools)
         let response_stream =
@@ -331,7 +331,7 @@ pub async fn run(args: &PromptArgs) -> llm_core::Result<()> {
             chunks.push(chunk);
         }
         let usage_data = collect_usage(&chunks);
-        (collect_text(&chunks), chunks, Vec::new(), usage_data, Ok(()))
+        (collect_text(&chunks), chunks, Vec::new(), usage_data, None)
     };
 
     let duration_ms = start.elapsed().as_millis() as u64;
@@ -373,8 +373,10 @@ pub async fn run(args: &PromptArgs) -> llm_core::Result<()> {
         conversation_id
     };
 
-    // Checked after logging, because the tools did run.
-    answer?;
+    // Returned after logging, because tools may have run.
+    if let Some(error) = failure {
+        return Err(error);
+    }
 
     // JSON output envelope
     if json_output {
