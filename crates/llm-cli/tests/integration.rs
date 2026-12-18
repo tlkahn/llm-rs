@@ -2005,7 +2005,7 @@ async fn tool_that_was_not_selected_does_not_run() {
 
 /// Run a command that uses the `record` tool. The first OpenAI reply calls it,
 /// and every later request gets `later_reply`.
-async fn run_with_failing_later_reply(
+async fn run_with_later_reply(
     dir: &TempDir,
     args: &[&str],
     stdin: &str,
@@ -2053,14 +2053,13 @@ async fn failed_later_reply_keeps_the_tool_log() {
     ] {
         let dir = TempDir::new().unwrap();
         let args = ["prompt", "-m", "gpt-4o-mini", "-T", "record", "Go"];
-        run_with_failing_later_reply(&dir, &args, "", later_reply).await.code(3);
+        run_with_later_reply(&dir, &args, "", later_reply).await.code(3);
         assert_first_call_is_logged(&dir);
     }
 }
 
-#[tokio::test]
-async fn agent_run_keeps_the_tool_log_when_a_later_reply_fails() {
-    let dir = TempDir::new().unwrap();
+/// Add an agent named `recorder` that uses the `record` tool.
+fn add_recorder_agent(dir: &TempDir) {
     let agents_dir = dir.path().join("agents");
     fs::create_dir_all(&agents_dir).unwrap();
     fs::write(
@@ -2068,8 +2067,14 @@ async fn agent_run_keeps_the_tool_log_when_a_later_reply_fails() {
         "model = \"gpt-4o-mini\"\ntools = [\"record\"]\n",
     )
     .unwrap();
+}
+
+#[tokio::test]
+async fn agent_run_keeps_the_tool_log_when_a_later_reply_fails() {
+    let dir = TempDir::new().unwrap();
+    add_recorder_agent(&dir);
     let args = ["agent", "run", "recorder", "Go"];
-    run_with_failing_later_reply(&dir, &args, "", ResponseTemplate::new(500)).await.code(3);
+    run_with_later_reply(&dir, &args, "", ResponseTemplate::new(500)).await.code(3);
     assert_first_call_is_logged(&dir);
 }
 
@@ -2077,8 +2082,47 @@ async fn agent_run_keeps_the_tool_log_when_a_later_reply_fails() {
 async fn chat_keeps_the_tool_log_when_a_later_reply_fails() {
     let dir = TempDir::new().unwrap();
     let args = ["chat", "-m", "gpt-4o-mini", "-T", "record"];
-    run_with_failing_later_reply(&dir, &args, "Go\n", ResponseTemplate::new(500)).await.code(3);
+    run_with_later_reply(&dir, &args, "Go\n", ResponseTemplate::new(500)).await.code(3);
     assert_first_call_is_logged(&dir);
+}
+
+/// Make every attempt to write a log fail.
+fn break_logging(dir: &TempDir) {
+    fs::write(dir.path().join("logs"), "not a directory").unwrap();
+}
+
+#[tokio::test]
+async fn log_failure_does_not_hide_the_chain_error() {
+    let dir = TempDir::new().unwrap();
+    break_logging(&dir);
+    let args = ["prompt", "-m", "gpt-4o-mini", "-T", "record", "Go"];
+    run_with_later_reply(&dir, &args, "", ResponseTemplate::new(500))
+        .await
+        .code(3)
+        .stderr(predicate::str::contains("Warning: failed to log"))
+        .stderr(predicate::str::contains("HTTP error 500"));
+}
+
+#[tokio::test]
+async fn agent_run_log_failure_does_not_hide_the_chain_error() {
+    let dir = TempDir::new().unwrap();
+    add_recorder_agent(&dir);
+    break_logging(&dir);
+    let args = ["agent", "run", "recorder", "Go"];
+    run_with_later_reply(&dir, &args, "", ResponseTemplate::new(500))
+        .await
+        .code(3)
+        .stderr(predicate::str::contains("Warning: failed to log"))
+        .stderr(predicate::str::contains("HTTP error 500"));
+}
+
+#[tokio::test]
+async fn log_failure_still_fails_a_successful_prompt() {
+    let dir = TempDir::new().unwrap();
+    break_logging(&dir);
+    let done = ResponseTemplate::new(200).set_body_string(openai_streaming_body("Done."));
+    let args = ["prompt", "-m", "gpt-4o-mini", "-T", "record", "Go"];
+    run_with_later_reply(&dir, &args, "", done).await.code(1);
 }
 
 #[tokio::test]

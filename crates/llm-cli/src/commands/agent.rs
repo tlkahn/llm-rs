@@ -511,9 +511,9 @@ async fn run_agent(args: &AgentRunArgs) -> llm_core::Result<()> {
             duration_ms,
             datetime: chrono::Utc::now().to_rfc3339(),
         };
-        let store = llm_store::LogStore::open(&paths.logs_dir())?;
-        let cid = store.log_response(None, &model_id, &response)?;
-        Some(cid)
+        let logged = llm_store::LogStore::open(&paths.logs_dir())
+            .and_then(|store| store.log_response(None, &model_id, &response));
+        super::logged_id(logged, failure.as_ref())?
     } else {
         None
     };
