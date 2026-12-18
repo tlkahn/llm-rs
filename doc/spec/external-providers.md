@@ -209,6 +209,16 @@ $ echo '...' | llm-provider-mistral --model bad-model --stream
 (exit 1)
 ```
 
+### Background processes
+
+A provider that starts a background process must redirect that process's stdout and stderr, for example to `/dev/null`:
+
+```sh
+refresh-cache >/dev/null 2>&1 &
+```
+
+Otherwise the process inherits both and keeps them open after the provider exits. llm-rs waits for stdout to close in both modes, and for stderr as well without `--stream`. It sets no time limit, so a background process that never ends makes llm-rs hang.
+
 ---
 
 ## Complete Example: Shell Script Provider
