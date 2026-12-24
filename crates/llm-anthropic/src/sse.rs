@@ -26,7 +26,7 @@ pub fn parse_sse_events(input: &str) -> Vec<StreamEvent> {
 /// Incremental SSE parser for streaming byte buffers.
 /// Feed bytes as they arrive; pull parsed events out.
 pub struct SseParser {
-    buffer: String,
+    buffer: Vec<u8>,
     events: VecDeque<StreamEvent>,
     done: bool,
 }
@@ -40,7 +40,7 @@ impl Default for SseParser {
 impl SseParser {
     pub fn new() -> Self {
         Self {
-            buffer: String::new(),
+            buffer: Vec::new(),
             events: VecDeque::new(),
             done: false,
         }
@@ -51,8 +51,7 @@ impl SseParser {
     }
 
     pub fn feed(&mut self, data: &[u8]) {
-        let text = String::from_utf8_lossy(data);
-        self.buffer.push_str(&text);
+        self.buffer.extend_from_slice(data);
         self.drain_buffer();
     }
 
@@ -61,10 +60,15 @@ impl SseParser {
     }
 
     fn drain_buffer(&mut self) {
-        // SSE events are separated by "\n\n"
-        while let Some(pos) = self.buffer.find("\n\n") {
-            let event_text = self.buffer[..pos].to_string();
-            self.buffer = self.buffer[pos + 2..].to_string();
+        // A network chunk can end within a UTF-8 character. Decode only framed events.
+        let mut consumed = 0;
+        while let Some(relative_end) = self.buffer[consumed..]
+            .windows(2)
+            .position(|pair| pair == b"\n\n")
+        {
+            let end = consumed + relative_end;
+            let event_text = String::from_utf8_lossy(&self.buffer[consumed..end]);
+            consumed = end + 2;
 
             // Extract the data: line from the event block (may also contain event: line)
             for line in event_text.lines() {
@@ -79,6 +83,7 @@ impl SseParser {
                 }
             }
         }
+        self.buffer.drain(..consumed);
     }
 }
 
@@ -238,5 +243,41 @@ mod tests {
         assert!(parser.is_done());
         let event = parser.next_event();
         assert!(matches!(event, Some(StreamEvent::MessageStop)));
+    }
+
+    #[test]
+    fn incremental_parser_preserves_text_at_every_byte_boundary() {
+        let input = make_sse_event(
+            "content_block_delta",
+            r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"你好🦀"}}"#,
+        );
+        for split in 0..=input.len() {
+            let mut parser = SseParser::new();
+            let (first, second) = input.as_bytes().split_at(split);
+            parser.feed(first);
+            parser.feed(second);
+            let Some(StreamEvent::ContentBlockDelta { delta, .. }) = parser.next_event() else {
+                panic!("expected text event at split {split}");
+            };
+            assert_eq!(delta.text.as_deref(), Some("你好🦀"), "split {split}");
+            assert!(parser.next_event().is_none());
+        }
+    }
+
+    #[test]
+    fn incremental_parser_preserves_split_tool_arguments() {
+        let input = make_sse_event(
+            "content_block_delta",
+            r#"{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"city\":\"北京🦀\"}"}}"#,
+        );
+        let mut parser = SseParser::new();
+        for byte in input.as_bytes().chunks(1) {
+            parser.feed(byte);
+        }
+        let Some(StreamEvent::ContentBlockDelta { delta, .. }) = parser.next_event() else {
+            panic!("expected tool event");
+        };
+        assert_eq!(delta.partial_json.as_deref(), Some(r#"{"city":"北京🦀"}"#));
+        assert!(parser.next_event().is_none());
     }
 }
