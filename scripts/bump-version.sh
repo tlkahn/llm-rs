@@ -2,18 +2,21 @@
 #
 # scripts/bump-version.sh vX.Y[.Z]
 #
-# Bumps the four version strings to match a git tag, then re-reads each file
-# and fails loudly if any string didn't take. Run before tagging — see §3a in
-# doc/process.md.
+# Bumps every version string to match a git tag, refreshes the lockfiles, then
+# checks the result and fails loudly if anything didn't take. Run before
+# tagging — see §3a in doc/process.md.
 #
 # Files bumped:
 #   1. Cargo.toml                            ([workspace.package] version)
 #   2. crates/llm-wasm/Cargo.toml            (excluded crate, standalone)
 #   3. crates/llm-python/Cargo.toml          (excluded crate, standalone)
 #   4. crates/llm-python/pyproject.toml      (Python wheel — uv cache key)
+#   5. crates/*/Cargo.toml                   (version requirements between crates)
+#   6. Cargo.lock, plus the llm-wasm and llm-python lockfiles
 #
 # The 5 in-workspace crates (llm-core, llm-openai, llm-anthropic, llm-store,
-# llm-cli) inherit version from [workspace.package] and need no edits.
+# llm-cli) inherit their own version from [workspace.package]. The path
+# dependencies between them also carry a version, which crates.io requires.
 
 set -euo pipefail
 
@@ -41,6 +44,9 @@ FILES=(
     "crates/llm-python/Cargo.toml"
     "crates/llm-python/pyproject.toml"
 )
+
+# Each has its own lockfile next to it.
+LOCK_ROOTS=("." "crates/llm-wasm" "crates/llm-python")
 
 # Bump: rewrite the first `^version = "..."` line in each file. The package
 # version is always at column 0; dependency versions live inside `{ ... }`
@@ -79,11 +85,23 @@ if [ "$fail" -ne 0 ]; then
     exit 1
 fi
 
+# Path dependencies between crates: `{ path = "../llm-core", version = "..." }`.
+perl -i -pe 's/(path = "\.\.\/[^"]+", version = ")[^"]*"/${1}'"$VERSION"'"/' \
+    "$REPO_ROOT"/crates/*/Cargo.toml
+
+# Refresh only our own crates in each lockfile, then check that it is current.
+for dir in "${LOCK_ROOTS[@]}"; do
+    manifest="$REPO_ROOT/$dir/Cargo.toml"
+    cargo update --quiet --workspace --manifest-path "$manifest"
+    cargo metadata --locked --format-version 1 --manifest-path "$manifest" >/dev/null
+    printf '  ok    %s/Cargo.lock\n' "$dir"
+done
+
 cat <<EOF
 
 Bumped to $VERSION. Next:
 
-  git add ${FILES[*]}
+  git add Cargo.toml Cargo.lock 'crates/*/Cargo.toml' 'crates/*/Cargo.lock' crates/llm-python/pyproject.toml
   git commit -m "Bump version to $VERSION"
   git tag $TAG
 EOF

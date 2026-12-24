@@ -1,16 +1,21 @@
+use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;
 
-/// Scan PATH for executables matching the given prefix (e.g. "llm-tool-").
-fn scan_path(prefix: &str) -> Vec<PathBuf> {
-    let path_var = match std::env::var_os("PATH") {
-        Some(p) => p,
-        None => return Vec::new(),
-    };
+/// The process's `PATH`, or an empty search path if it is unset.
+fn path_var() -> OsString {
+    std::env::var_os("PATH").unwrap_or_default()
+}
 
+/// Scan `search_path` (in `PATH` format) for executables matching the given
+/// prefix (e.g. "llm-tool-").
+///
+/// Tests pass their fixture directories here. Changing `PATH` in the test
+/// process would break scripts that other tests start at the same time.
+fn scan_path(search_path: &OsStr, prefix: &str) -> Vec<PathBuf> {
     let mut seen = std::collections::HashSet::new();
     let mut results = Vec::new();
 
-    for dir in std::env::split_paths(&path_var) {
+    for dir in std::env::split_paths(search_path) {
         let entries = match std::fs::read_dir(&dir) {
             Ok(e) => e,
             Err(_) => continue,
@@ -50,12 +55,12 @@ fn scan_path(prefix: &str) -> Vec<PathBuf> {
 
 /// Discover external tool binaries (`llm-tool-*`) on PATH.
 pub fn discover_tools() -> Vec<PathBuf> {
-    scan_path("llm-tool-")
+    scan_path(&path_var(), "llm-tool-")
 }
 
 /// Discover external provider binaries (`llm-provider-*`) on PATH.
 pub fn discover_providers() -> Vec<PathBuf> {
-    scan_path("llm-provider-")
+    scan_path(&path_var(), "llm-provider-")
 }
 
 /// Fetch tool schema by running `binary --schema` and parsing the JSON output.
@@ -238,6 +243,7 @@ pub async fn fetch_provider_key_info(
 
 #[cfg(test)]
 mod tests {
+    use super::super::test_util::write_script;
     use super::*;
     use tempfile::TempDir;
 
@@ -263,125 +269,95 @@ mod tests {
         path
     }
 
+    fn file_names(paths: &[PathBuf]) -> Vec<String> {
+        paths
+            .iter()
+            .map(|p| p.file_name().unwrap().to_string_lossy().to_string())
+            .collect()
+    }
+
     #[test]
-    fn discover_tools_finds_matching_binaries() {
+    fn scan_path_finds_matching_binaries() {
         let dir = TempDir::new().unwrap();
         make_executable(dir.path(), "llm-tool-foo");
         make_executable(dir.path(), "llm-tool-bar");
         make_executable(dir.path(), "other-binary");
 
-        temp_env::with_var("PATH", Some(dir.path().to_str().unwrap()), || {
-            let tools = discover_tools();
-            let names: Vec<String> = tools
-                .iter()
-                .map(|p| p.file_name().unwrap().to_string_lossy().to_string())
-                .collect();
-            assert!(names.contains(&"llm-tool-foo".to_string()));
-            assert!(names.contains(&"llm-tool-bar".to_string()));
-            assert!(!names.contains(&"other-binary".to_string()));
-        });
+        let tools = scan_path(dir.path().as_os_str(), "llm-tool-");
+        let names = file_names(&tools);
+        assert!(names.contains(&"llm-tool-foo".to_string()));
+        assert!(names.contains(&"llm-tool-bar".to_string()));
+        assert!(!names.contains(&"other-binary".to_string()));
     }
 
     #[test]
-    fn discover_tools_skips_non_executable() {
+    fn scan_path_skips_non_executable() {
         let dir = TempDir::new().unwrap();
         make_non_executable(dir.path(), "llm-tool-noexec");
         make_executable(dir.path(), "llm-tool-exec");
 
-        temp_env::with_var("PATH", Some(dir.path().to_str().unwrap()), || {
-            let tools = discover_tools();
-            let names: Vec<String> = tools
-                .iter()
-                .map(|p| p.file_name().unwrap().to_string_lossy().to_string())
-                .collect();
-            assert!(names.contains(&"llm-tool-exec".to_string()));
-            assert!(!names.contains(&"llm-tool-noexec".to_string()));
-        });
+        let tools = scan_path(dir.path().as_os_str(), "llm-tool-");
+        let names = file_names(&tools);
+        assert!(names.contains(&"llm-tool-exec".to_string()));
+        assert!(!names.contains(&"llm-tool-noexec".to_string()));
     }
 
     #[test]
-    fn discover_tools_skips_directories() {
+    fn scan_path_skips_directories() {
         let dir = TempDir::new().unwrap();
         std::fs::create_dir(dir.path().join("llm-tool-dir")).unwrap();
         make_executable(dir.path(), "llm-tool-real");
 
-        temp_env::with_var("PATH", Some(dir.path().to_str().unwrap()), || {
-            let tools = discover_tools();
-            let names: Vec<String> = tools
-                .iter()
-                .map(|p| p.file_name().unwrap().to_string_lossy().to_string())
-                .collect();
-            assert!(names.contains(&"llm-tool-real".to_string()));
-            assert!(!names.contains(&"llm-tool-dir".to_string()));
-        });
+        let tools = scan_path(dir.path().as_os_str(), "llm-tool-");
+        let names = file_names(&tools);
+        assert!(names.contains(&"llm-tool-real".to_string()));
+        assert!(!names.contains(&"llm-tool-dir".to_string()));
     }
 
     #[test]
-    fn discover_providers_finds_matching_binaries() {
+    fn scan_path_matches_only_the_given_prefix() {
         let dir = TempDir::new().unwrap();
         make_executable(dir.path(), "llm-provider-ollama");
         make_executable(dir.path(), "llm-tool-foo");
 
-        temp_env::with_var("PATH", Some(dir.path().to_str().unwrap()), || {
-            let providers = discover_providers();
-            let names: Vec<String> = providers
-                .iter()
-                .map(|p| p.file_name().unwrap().to_string_lossy().to_string())
-                .collect();
-            assert!(names.contains(&"llm-provider-ollama".to_string()));
-            assert!(!names.contains(&"llm-tool-foo".to_string()));
-        });
+        let providers = scan_path(dir.path().as_os_str(), "llm-provider-");
+        let names = file_names(&providers);
+        assert!(names.contains(&"llm-provider-ollama".to_string()));
+        assert!(!names.contains(&"llm-tool-foo".to_string()));
     }
 
     #[test]
-    fn discover_deduplicates_across_path_dirs() {
+    fn scan_path_deduplicates_across_dirs() {
         let dir1 = TempDir::new().unwrap();
         let dir2 = TempDir::new().unwrap();
         make_executable(dir1.path(), "llm-tool-dup");
         make_executable(dir2.path(), "llm-tool-dup");
 
-        let path = format!(
-            "{}:{}",
-            dir1.path().display(),
-            dir2.path().display()
-        );
-        temp_env::with_var("PATH", Some(&path), || {
-            let tools = discover_tools();
-            let names: Vec<String> = tools
-                .iter()
-                .map(|p| p.file_name().unwrap().to_string_lossy().to_string())
-                .collect();
-            // Should appear exactly once (first wins)
-            assert_eq!(names.iter().filter(|n| *n == "llm-tool-dup").count(), 1);
-            // Should be from dir1
-            assert!(tools[0].starts_with(dir1.path()));
-        });
+        let path = std::env::join_paths([dir1.path(), dir2.path()]).unwrap();
+        let tools = scan_path(&path, "llm-tool-");
+        let names = file_names(&tools);
+        // Should appear exactly once (first wins)
+        assert_eq!(names.iter().filter(|n| *n == "llm-tool-dup").count(), 1);
+        // Should be from dir1
+        assert!(tools[0].starts_with(dir1.path()));
     }
 
     #[test]
-    fn discover_handles_empty_path() {
-        temp_env::with_var("PATH", Some(""), || {
-            let tools = discover_tools();
-            assert!(tools.is_empty());
-        });
+    fn scan_path_handles_empty_path() {
+        let tools = scan_path(OsStr::new(""), "llm-tool-");
+        assert!(tools.is_empty());
     }
 
     #[tokio::test]
     async fn fetch_tool_schema_parses_valid_output() {
         let dir = TempDir::new().unwrap();
-        let script = dir.path().join("llm-tool-upper");
-        std::fs::write(
-            &script,
+        let script = write_script(
+            dir.path(),
+            "llm-tool-upper",
             r#"#!/bin/sh
 echo '{"name":"upper","description":"Uppercase text","input_schema":{"type":"object","properties":{"text":{"type":"string"}},"required":["text"]}}'
 "#,
-        )
-        .unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
+        );
 
         let tool = fetch_tool_schema(&script, std::time::Duration::from_secs(5))
             .await
@@ -394,13 +370,7 @@ echo '{"name":"upper","description":"Uppercase text","input_schema":{"type":"obj
     #[tokio::test]
     async fn fetch_tool_schema_error_on_invalid_json() {
         let dir = TempDir::new().unwrap();
-        let script = dir.path().join("llm-tool-bad");
-        std::fs::write(&script, "#!/bin/sh\necho 'not json'").unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
+        let script = write_script(dir.path(), "llm-tool-bad", "#!/bin/sh\necho 'not json'");
 
         let result = fetch_tool_schema(&script, std::time::Duration::from_secs(5)).await;
         assert!(result.is_err());
@@ -409,13 +379,7 @@ echo '{"name":"upper","description":"Uppercase text","input_schema":{"type":"obj
     #[tokio::test]
     async fn fetch_tool_schema_error_on_nonzero_exit() {
         let dir = TempDir::new().unwrap();
-        let script = dir.path().join("llm-tool-fail");
-        std::fs::write(&script, "#!/bin/sh\nexit 1").unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
+        let script = write_script(dir.path(), "llm-tool-fail", "#!/bin/sh\nexit 1");
 
         let result = fetch_tool_schema(&script, std::time::Duration::from_secs(5)).await;
         assert!(result.is_err());
@@ -424,13 +388,7 @@ echo '{"name":"upper","description":"Uppercase text","input_schema":{"type":"obj
     #[tokio::test]
     async fn fetch_tool_schema_error_on_timeout() {
         let dir = TempDir::new().unwrap();
-        let script = dir.path().join("llm-tool-slow");
-        std::fs::write(&script, "#!/bin/sh\nsleep 10").unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
+        let script = write_script(dir.path(), "llm-tool-slow", "#!/bin/sh\nsleep 10");
 
         let result =
             fetch_tool_schema(&script, std::time::Duration::from_millis(100)).await;
@@ -442,13 +400,7 @@ echo '{"name":"upper","description":"Uppercase text","input_schema":{"type":"obj
     #[tokio::test]
     async fn fetch_provider_id_returns_trimmed_string() {
         let dir = TempDir::new().unwrap();
-        let script = dir.path().join("llm-provider-test");
-        std::fs::write(&script, "#!/bin/sh\necho '  ollama  '").unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
+        let script = write_script(dir.path(), "llm-provider-test", "#!/bin/sh\necho '  ollama  '");
 
         let id = fetch_provider_id(&script, std::time::Duration::from_secs(5))
             .await
@@ -459,19 +411,13 @@ echo '{"name":"upper","description":"Uppercase text","input_schema":{"type":"obj
     #[tokio::test]
     async fn fetch_provider_models_parses_json_array() {
         let dir = TempDir::new().unwrap();
-        let script = dir.path().join("llm-provider-test");
-        std::fs::write(
-            &script,
+        let script = write_script(
+            dir.path(),
+            "llm-provider-test",
             r#"#!/bin/sh
 echo '[{"id":"llama3","can_stream":true,"supports_tools":false,"supports_schema":false,"attachment_types":[]}]'
 "#,
-        )
-        .unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
+        );
 
         let models = fetch_provider_models(&script, std::time::Duration::from_secs(5))
             .await
@@ -484,19 +430,13 @@ echo '[{"id":"llama3","can_stream":true,"supports_tools":false,"supports_schema"
     #[tokio::test]
     async fn fetch_provider_key_info_parses() {
         let dir = TempDir::new().unwrap();
-        let script = dir.path().join("llm-provider-test");
-        std::fs::write(
-            &script,
+        let script = write_script(
+            dir.path(),
+            "llm-provider-test",
             r#"#!/bin/sh
 echo '{"needed":true,"env_var":"OLLAMA_KEY"}'
 "#,
-        )
-        .unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
+        );
 
         let info = fetch_provider_key_info(&script, std::time::Duration::from_secs(5))
             .await

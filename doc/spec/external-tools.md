@@ -192,6 +192,8 @@ If stderr is empty on a non-zero exit, the error message defaults to `"tool exit
 
 If the tool does not exit within 30 seconds, it is killed and the LLM receives a timeout error: `"tool <name> timed out"`.
 
+A tool that starts a background process must redirect that process's stdout and stderr, for example with `refresh-cache >/dev/null 2>&1 &`. Otherwise the process inherits both and keeps them open after the tool exits. llm-rs waits for both to close, so the call takes as long as the background process. After 30 seconds it is reported as `timed out`, even if the tool itself succeeded.
+
 ### Summary table
 
 | Exit code | stdout | stderr | Result |

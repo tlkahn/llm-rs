@@ -625,13 +625,18 @@ fn exit_code_unknown_model() {
 #[test]
 fn models_list_includes_anthropic() {
     let dir = TempDir::new().unwrap();
-    llm_with_dir(&dir)
-        .args(["models", "list"])
-        .assert()
-        .success()
-        .stdout(predicate::str::contains("claude-opus-4-6"))
-        .stdout(predicate::str::contains("claude-sonnet-4-6"))
-        .stdout(predicate::str::contains("claude-haiku-4-5"));
+    let mut assert = llm_with_dir(&dir).args(["models", "list"]).assert().success();
+    for model in [
+        "claude-haiku-5-5",
+        "claude-sonnet-5-5",
+        "claude-opus-5-5",
+        "claude-fable-5-2",
+        "claude-opus-4-6",
+        "claude-sonnet-4-6",
+        "claude-haiku-4-5",
+    ] {
+        assert = assert.stdout(predicate::str::contains(model));
+    }
 }
 
 /// Returns a non-streaming Anthropic Messages API JSON body.
@@ -719,6 +724,123 @@ async fn prompt_anthropic_streaming() {
         .assert()
         .success()
         .stdout(predicate::str::contains("Hello world"));
+}
+
+/// A remark, then a call to `llm_version`, in one reply.
+fn anthropic_remark_and_tool_call() -> serde_json::Value {
+    let mut body = anthropic_non_streaming_body("Let me check.");
+    body["stop_reason"] = "tool_use".into();
+    body["content"].as_array_mut().unwrap().push(serde_json::json!({
+        "type": "tool_use", "id": "toolu_1", "name": "llm_version", "input": {}
+    }));
+    body
+}
+
+#[tokio::test]
+async fn prompt_schema_with_tool_prints_only_json() {
+    let server = MockServer::start().await;
+    let dir = TempDir::new().unwrap();
+
+    // The first request gets the tool call, the second one the JSON.
+    Mock::given(method("POST"))
+        .and(match_path("/v1/messages"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(anthropic_remark_and_tool_call()))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(match_path("/v1/messages"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(anthropic_non_streaming_body(r#"{"version":"1.2.3"}"#)),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let output = llm_with_dir(&dir)
+        .args([
+            "prompt", "--no-stream", "-n", "-m", "claude-haiku-5-5", "-T", "llm_version",
+            "--schema", "version str", "What version?",
+        ])
+        .env("ANTHROPIC_BASE_URL", server.uri())
+        .env("ANTHROPIC_API_KEY", "sk-ant-test")
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+
+    let json: serde_json::Value = serde_json::from_slice(&output).unwrap();
+    assert_eq!(json, serde_json::json!({"version": "1.2.3"}));
+}
+
+/// Run a schema prompt whose only allowed iteration ends in a tool call.
+async fn schema_prompt_at_chain_limit(dir: &TempDir, extra_args: &[&str]) -> assert_cmd::assert::Assert {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(match_path("/v1/messages"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(anthropic_remark_and_tool_call()),
+        )
+        .mount(&server)
+        .await;
+
+    llm_with_dir(dir)
+        .args([
+            "prompt", "--no-stream", "-m", "claude-haiku-5-5", "-T", "llm_version",
+            "--schema", "version str", "--chain-limit", "1", "What version?",
+        ])
+        .args(extra_args)
+        .env("ANTHROPIC_BASE_URL", server.uri())
+        .env("ANTHROPIC_API_KEY", "sk-ant-test")
+        .assert()
+}
+
+#[tokio::test]
+async fn prompt_schema_fails_at_chain_limit() {
+    let dir = TempDir::new().unwrap();
+    schema_prompt_at_chain_limit(&dir, &[])
+        .await
+        .code(2)
+        .stdout("")
+        .stderr(predicate::str::contains("no answer matching the schema"));
+}
+
+/// The response in the log. Panics unless there is exactly one.
+fn logged_response(dir: &TempDir) -> serde_json::Value {
+    let logs: Vec<_> = fs::read_dir(dir.path().join("logs"))
+        .expect("nothing was logged")
+        .collect();
+    assert_eq!(logs.len(), 1);
+    let log = fs::read_to_string(logs[0].as_ref().unwrap().path()).unwrap();
+    let lines: Vec<_> = log.lines().collect();
+    assert_eq!(lines.len(), 2, "{log}");
+    serde_json::from_str(lines[1]).unwrap()
+}
+
+#[tokio::test]
+async fn prompt_schema_failure_is_logged() {
+    let dir = TempDir::new().unwrap();
+    schema_prompt_at_chain_limit(&dir, &[]).await.code(2);
+
+    let record = logged_response(&dir);
+    assert_eq!(record["tool_calls"][0]["name"], "llm_version");
+    assert_eq!(record["tool_results"].as_array().map(Vec::len), Some(1));
+}
+
+#[tokio::test]
+async fn failed_schema_answer_is_logged() {
+    // The next `llm prompt -c` sends it to the model.
+    let dir = TempDir::new().unwrap();
+    schema_prompt_at_chain_limit(&dir, &[]).await.code(2).stdout("");
+    assert_eq!(logged_response(&dir)["response"], "Let me check.");
+}
+
+#[tokio::test]
+async fn prompt_schema_failure_prints_no_json_envelope() {
+    let dir = TempDir::new().unwrap();
+    schema_prompt_at_chain_limit(&dir, &["--json"]).await.code(2).stdout("");
 }
 
 // ==========================================================================
@@ -1619,6 +1741,507 @@ async fn prompt_with_external_tool_in_chain() {
         .assert()
         .success()
         .stdout(predicate::str::contains("HELLO"));
+}
+
+// --- Streams that end early ---
+
+/// An Anthropic SSE body made of `events`, after a `message_start`.
+fn anthropic_sse(events: &[serde_json::Value]) -> String {
+    let start = serde_json::json!({"type": "message_start", "message": {
+        "id": "msg_1", "role": "assistant", "model": "claude-haiku-5-5",
+        "usage": {"input_tokens": 10, "output_tokens": 0}
+    }});
+    std::iter::once(&start)
+        .chain(events)
+        .map(|e| format!("event: {}\ndata: {e}\n\n", e["type"].as_str().unwrap()))
+        .collect()
+}
+
+/// The start of a call to the `record` tool, which takes no arguments.
+fn record_call_start() -> serde_json::Value {
+    serde_json::json!({"type": "content_block_start", "index": 0, "content_block": {
+        "type": "tool_use", "id": "toolu_1", "name": "record", "input": {}
+    }})
+}
+
+/// Stream `first_reply`, then a final text reply to any later request, while
+/// the `record` tool is available. Returns the run and the arguments of each
+/// tool call, one line per call.
+async fn stream_with_record_tool(
+    first_reply: String,
+    extra_args: &[&str],
+) -> (assert_cmd::assert::Assert, String) {
+    let server = MockServer::start().await;
+    let dir = TempDir::new().unwrap();
+    let record_file = dir.path().join("calls");
+
+    Mock::given(method("POST"))
+        .and(match_path("/v1/messages"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(first_reply))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(match_path("/v1/messages"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(anthropic_streaming_body("Done.")))
+        .mount(&server)
+        .await;
+
+    let assert = llm_with_dir(&dir)
+        .args(["prompt", "-n", "-m", "claude-haiku-5-5", "-T", "record", "Go"])
+        .args(extra_args)
+        .env("PATH", path_with_fixtures())
+        .env("RECORD_FILE", &record_file)
+        .env("ANTHROPIC_BASE_URL", server.uri())
+        .env("ANTHROPIC_API_KEY", "sk-ant-test")
+        .assert();
+    (assert, fs::read_to_string(&record_file).unwrap_or_default())
+}
+
+#[tokio::test]
+async fn truncated_stream_does_not_run_the_tool() {
+    let (run, calls) = stream_with_record_tool(anthropic_sse(&[record_call_start()]), &[]).await;
+    assert_eq!(calls, "", "the tool ran");
+    run.code(3)
+        .stderr(predicate::str::contains("the stream ended before the reply was complete"));
+}
+
+#[tokio::test]
+async fn completed_tool_call_without_arguments_runs_once() {
+    let reply = anthropic_sse(&[
+        record_call_start(),
+        serde_json::json!({"type": "content_block_stop", "index": 0}),
+        serde_json::json!({
+            "type": "message_delta",
+            "delta": {"stop_reason": "tool_use"},
+            "usage": {"output_tokens": 5}
+        }),
+        serde_json::json!({"type": "message_stop"}),
+    ]);
+    let (run, calls) = stream_with_record_tool(reply, &[]).await;
+    run.success().stdout(predicate::str::contains("Done."));
+    assert_eq!(calls, "{}\n");
+}
+
+#[tokio::test]
+async fn malformed_tool_arguments_do_not_run_the_tool() {
+    // The reply is complete, so nothing but the arguments is wrong.
+    let reply = anthropic_sse(&[
+        record_call_start(),
+        serde_json::json!({"type": "content_block_delta", "index": 0,
+            "delta": {"type": "input_json_delta", "partial_json": "{\"lab"}}),
+        serde_json::json!({"type": "content_block_stop", "index": 0}),
+        serde_json::json!({
+            "type": "message_delta",
+            "delta": {"stop_reason": "tool_use"},
+            "usage": {"output_tokens": 5}
+        }),
+        serde_json::json!({"type": "message_stop"}),
+    ]);
+    let (run, calls) = stream_with_record_tool(reply, &[]).await;
+    assert_eq!(calls, "", "the tool ran");
+    run.code(3).stderr(predicate::str::contains(
+        r#"the arguments of tool call "record" are not valid JSON"#,
+    ));
+}
+
+/// One event of a streamed OpenAI reply.
+fn openai_event(delta: serde_json::Value, finish_reason: Option<&str>) -> String {
+    let data = serde_json::json!({"id": "1", "model": "gpt-4o-mini", "choices": [
+        {"index": 0, "delta": delta, "finish_reason": finish_reason}
+    ]});
+    format!("data: {data}\n\n")
+}
+
+/// A complete OpenAI reply with one event per entry of `calls`.
+fn openai_tool_call_stream(calls: &[serde_json::Value]) -> String {
+    let mut reply: String = calls
+        .iter()
+        .map(|call| openai_event(serde_json::json!({"tool_calls": [call]}), None))
+        .collect();
+    reply += &openai_event(serde_json::json!({}), Some("tool_calls"));
+    reply + "data: [DONE]\n\n"
+}
+
+/// The header of a streamed call to the `record` tool.
+fn openai_record_call(index: u32, id: &str, arguments: &str) -> serde_json::Value {
+    serde_json::json!({"index": index, "id": id, "type": "function",
+        "function": {"name": "record", "arguments": arguments}})
+}
+
+/// The same as `stream_with_record_tool`, but from OpenAI. Also returns the
+/// request bodies.
+async fn stream_openai_with_record_tool(
+    first_reply: String,
+) -> (assert_cmd::assert::Assert, String, Vec<serde_json::Value>) {
+    stream_openai_with_tool("record", first_reply).await
+}
+
+/// The same with `tool` enabled instead. The `record` tool is still installed.
+async fn stream_openai_with_tool(
+    tool: &str,
+    first_reply: String,
+) -> (assert_cmd::assert::Assert, String, Vec<serde_json::Value>) {
+    let server = MockServer::start().await;
+    let dir = TempDir::new().unwrap();
+    let record_file = dir.path().join("calls");
+
+    Mock::given(method("POST"))
+        .and(match_path("/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(first_reply))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(match_path("/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(openai_streaming_body("Done.")))
+        .mount(&server)
+        .await;
+
+    let assert = llm_with_dir(&dir)
+        .args(["prompt", "-n", "-m", "gpt-4o-mini", "-T", tool, "--sequential-tools", "Go"])
+        .env("PATH", path_with_fixtures())
+        .env("RECORD_FILE", &record_file)
+        .env("OPENAI_BASE_URL", server.uri())
+        .env("OPENAI_API_KEY", "sk-test")
+        .assert();
+    let calls = fs::read_to_string(&record_file).unwrap_or_default();
+    let requests = server.received_requests().await.unwrap();
+    let bodies = requests.iter().map(|r| r.body_json().unwrap()).collect();
+    (assert, calls, bodies)
+}
+
+#[tokio::test]
+async fn interleaved_openai_tool_calls_keep_their_arguments() {
+    // Both calls start before either one gets its arguments.
+    let args = |index: u32, arguments: &str| {
+        serde_json::json!({"index": index, "function": {"arguments": arguments}})
+    };
+    let reply = openai_tool_call_stream(&[
+        openai_record_call(0, "call_1", ""),
+        openai_record_call(1, "call_2", ""),
+        args(0, r#"{"label":"A"}"#),
+        args(1, r#"{"label":"B"}"#),
+    ]);
+    let (run, calls, _) = stream_openai_with_record_tool(reply).await;
+    assert_eq!(calls, "{\"label\":\"A\"}\n{\"label\":\"B\"}\n");
+    run.success().stdout(predicate::str::contains("Done."));
+}
+
+#[tokio::test]
+async fn repeated_openai_call_header_runs_the_tool_once() {
+    let reply = openai_tool_call_stream(&[
+        openai_record_call(0, "call_1", ""),
+        openai_record_call(0, "call_1", r#"{"label":"A"}"#),
+    ]);
+    let (run, calls, _) = stream_openai_with_record_tool(reply).await;
+    assert_eq!(calls, "{\"label\":\"A\"}\n");
+    run.success().stdout(predicate::str::contains("Done."));
+}
+
+#[tokio::test]
+async fn arguments_follow_the_call_id() {
+    // Both calls share index 0, so only the ID tells them apart.
+    let reply = openai_tool_call_stream(&[
+        openai_record_call(0, "call_1", ""),
+        openai_record_call(0, "call_2", ""),
+        serde_json::json!({"index": 0, "id": "call_1",
+            "function": {"name": "", "arguments": r#"{"label":"A"}"#}}),
+    ]);
+    let (run, calls, _) = stream_openai_with_record_tool(reply).await;
+    assert_eq!(calls, "{\"label\":\"A\"}\n{}\n");
+    run.success().stdout(predicate::str::contains("Done."));
+}
+
+#[tokio::test]
+async fn split_openai_call_header_keeps_its_id() {
+    let reply = openai_tool_call_stream(&[
+        serde_json::json!({"index": 0, "id": "call_1", "type": "function"}),
+        serde_json::json!({"index": 0, "function": {"name": "record", "arguments": "{}"}}),
+    ]);
+    let (run, calls, requests) = stream_openai_with_record_tool(reply).await;
+    run.success().stdout(predicate::str::contains("Done."));
+    assert_eq!(calls, "{}\n");
+    let messages = requests[1]["messages"].as_array().unwrap();
+    let [.., call, result] = messages.as_slice() else {
+        panic!("expected a call and its result: {messages:?}");
+    };
+    assert_eq!(call["tool_calls"][0]["id"], "call_1");
+    assert_eq!(result["tool_call_id"], "call_1");
+}
+
+#[tokio::test]
+async fn blank_finish_reason_does_not_run_the_tool() {
+    let call = openai_record_call(0, "call_1", "");
+    let reply = openai_event(serde_json::json!({"tool_calls": [call]}), Some(""));
+    let (run, calls, _) = stream_openai_with_record_tool(reply).await;
+    assert_eq!(calls, "", "the tool ran");
+    run.code(3)
+        .stderr(predicate::str::contains("the stream ended before the reply was complete"));
+}
+
+#[tokio::test]
+async fn tool_call_after_the_finish_reason_does_not_run() {
+    let call = openai_record_call(0, "call_1", "");
+    let reply = openai_event(serde_json::json!({}), Some("tool_calls"))
+        + &openai_event(serde_json::json!({"tool_calls": [call]}), None);
+    let (run, calls, _) = stream_openai_with_record_tool(reply).await;
+    assert_eq!(calls, "", "the tool ran");
+    run.code(3)
+        .stderr(predicate::str::contains("the stream ended before the reply was complete"));
+}
+
+#[tokio::test]
+async fn tool_that_was_not_selected_does_not_run() {
+    let reply = openai_tool_call_stream(&[openai_record_call(0, "call_1", "{}")]);
+    let (run, calls, requests) = stream_openai_with_tool("llm_version", reply).await;
+    assert_eq!(calls, "", "the tool ran");
+    run.success().stdout(predicate::str::contains("Done."));
+    let result = requests[1]["messages"].as_array().unwrap().last().unwrap();
+    assert_eq!(result["tool_call_id"], "call_1");
+    let content = result["content"].as_str().unwrap();
+    assert!(content.contains("unknown tool: record"), "{content}");
+}
+
+/// Run a command that uses the `record` tool. The first OpenAI reply calls it,
+/// and every later request gets `later_reply`.
+async fn run_with_later_reply(
+    dir: &TempDir,
+    args: &[&str],
+    stdin: &str,
+    later_reply: ResponseTemplate,
+) -> assert_cmd::assert::Assert {
+    let server = MockServer::start().await;
+    let call = openai_tool_call_stream(&[openai_record_call(0, "call_1", r#"{"label":"A"}"#)]);
+    for (reply, times) in [
+        (ResponseTemplate::new(200).set_body_string(call), 1),
+        (later_reply, u64::MAX),
+    ] {
+        Mock::given(method("POST"))
+            .and(match_path("/v1/chat/completions"))
+            .respond_with(reply)
+            .up_to_n_times(times)
+            .mount(&server)
+            .await;
+    }
+    llm_with_dir(dir)
+        .args(args)
+        .write_stdin(stdin.to_string())
+        .env("PATH", path_with_fixtures())
+        .env("RECORD_FILE", dir.path().join("calls"))
+        .env("OPENAI_BASE_URL", server.uri())
+        .env("OPENAI_API_KEY", "sk-test")
+        .assert()
+}
+
+/// The log holds the first call and its result, and nothing of the reply that
+/// failed.
+fn assert_first_call_is_logged(dir: &TempDir) {
+    let record = logged_response(dir);
+    let calls = record["tool_calls"].as_array().unwrap();
+    assert_eq!(calls.len(), 1, "{record}");
+    assert_eq!(calls[0]["arguments"], serde_json::json!({"label": "A"}));
+    assert_eq!(record["tool_results"].as_array().map(Vec::len), Some(1));
+}
+
+#[tokio::test]
+async fn failed_later_reply_keeps_the_tool_log() {
+    let malformed = openai_tool_call_stream(&[openai_record_call(0, "call_2", r#"{"lab"#)]);
+    for later_reply in [
+        ResponseTemplate::new(500),
+        ResponseTemplate::new(200).set_body_string(malformed),
+    ] {
+        let dir = TempDir::new().unwrap();
+        let args = ["prompt", "-m", "gpt-4o-mini", "-T", "record", "Go"];
+        run_with_later_reply(&dir, &args, "", later_reply).await.code(3);
+        assert_first_call_is_logged(&dir);
+    }
+}
+
+/// Add an agent named `recorder` that uses the `record` tool.
+fn add_recorder_agent(dir: &TempDir) {
+    let agents_dir = dir.path().join("agents");
+    fs::create_dir_all(&agents_dir).unwrap();
+    fs::write(
+        agents_dir.join("recorder.toml"),
+        "model = \"gpt-4o-mini\"\ntools = [\"record\"]\n",
+    )
+    .unwrap();
+}
+
+#[tokio::test]
+async fn agent_run_keeps_the_tool_log_when_a_later_reply_fails() {
+    let dir = TempDir::new().unwrap();
+    add_recorder_agent(&dir);
+    let args = ["agent", "run", "recorder", "Go"];
+    run_with_later_reply(&dir, &args, "", ResponseTemplate::new(500)).await.code(3);
+    assert_first_call_is_logged(&dir);
+}
+
+#[tokio::test]
+async fn chat_keeps_the_tool_log_when_a_later_reply_fails() {
+    let dir = TempDir::new().unwrap();
+    let args = ["chat", "-m", "gpt-4o-mini", "-T", "record"];
+    run_with_later_reply(&dir, &args, "Go\n", ResponseTemplate::new(500)).await.code(3);
+    assert_first_call_is_logged(&dir);
+}
+
+/// Make every attempt to write a log fail.
+fn break_logging(dir: &TempDir) {
+    fs::write(dir.path().join("logs"), "not a directory").unwrap();
+}
+
+#[tokio::test]
+async fn log_failure_does_not_hide_the_chain_error() {
+    let dir = TempDir::new().unwrap();
+    break_logging(&dir);
+    let args = ["prompt", "-m", "gpt-4o-mini", "-T", "record", "Go"];
+    run_with_later_reply(&dir, &args, "", ResponseTemplate::new(500))
+        .await
+        .code(3)
+        .stderr(predicate::str::contains("Warning: failed to log"))
+        .stderr(predicate::str::contains("HTTP error 500"));
+}
+
+#[tokio::test]
+async fn agent_run_log_failure_does_not_hide_the_chain_error() {
+    let dir = TempDir::new().unwrap();
+    add_recorder_agent(&dir);
+    break_logging(&dir);
+    let args = ["agent", "run", "recorder", "Go"];
+    run_with_later_reply(&dir, &args, "", ResponseTemplate::new(500))
+        .await
+        .code(3)
+        .stderr(predicate::str::contains("Warning: failed to log"))
+        .stderr(predicate::str::contains("HTTP error 500"));
+}
+
+#[tokio::test]
+async fn log_failure_still_fails_a_successful_prompt() {
+    let dir = TempDir::new().unwrap();
+    break_logging(&dir);
+    let done = ResponseTemplate::new(200).set_body_string(openai_streaming_body("Done."));
+    let args = ["prompt", "-m", "gpt-4o-mini", "-T", "record", "Go"];
+    run_with_later_reply(&dir, &args, "", done).await.code(1);
+}
+
+#[tokio::test]
+async fn zero_chain_limit_does_not_log_an_old_answer() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(match_path("/v1/chat/completions"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_string(openai_streaming_body("Old answer.")),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    let dir = TempDir::new().unwrap();
+    let run = |args: &[&str]| {
+        llm_with_dir(&dir)
+            .args(["prompt", "-m", "gpt-4o-mini"])
+            .args(args)
+            .env("OPENAI_BASE_URL", server.uri())
+            .env("OPENAI_API_KEY", "sk-test")
+            .assert()
+    };
+    run(&["First"]).success();
+    run(&["-c", "-T", "llm_version", "--schema", "label str", "--chain-limit", "0", "Go"]).code(2);
+
+    let logs: Vec<_> = fs::read_dir(dir.path().join("logs")).unwrap().collect();
+    assert_eq!(logs.len(), 1);
+    let log = fs::read_to_string(logs[0].as_ref().unwrap().path()).unwrap();
+    let last: serde_json::Value = serde_json::from_str(log.lines().last().unwrap()).unwrap();
+    assert_eq!(last["prompt"], "Go");
+    assert_eq!(last["response"], "");
+}
+
+#[tokio::test]
+async fn invalid_max_tokens_fails_before_any_request() {
+    let server = MockServer::start().await;
+    for model in ["claude-haiku-5-5", "gpt-4o-mini"] {
+        let dir = TempDir::new().unwrap();
+        llm_with_dir(&dir)
+            .args(["prompt", "-m", model, "-o", "max_tokens", "lots", "Go"])
+            .env("ANTHROPIC_BASE_URL", server.uri())
+            .env("ANTHROPIC_API_KEY", "sk-ant-test")
+            .env("OPENAI_BASE_URL", server.uri())
+            .env("OPENAI_API_KEY", "sk-test")
+            .assert()
+            .code(2)
+            .stderr(predicate::str::contains("max_tokens"));
+    }
+    assert_eq!(server.received_requests().await.unwrap().len(), 0);
+}
+
+#[tokio::test]
+async fn prompt_schema_fails_when_cut_off_mid_call() {
+    let reply = anthropic_sse(&[
+        serde_json::json!({"type": "content_block_start", "index": 0,
+            "content_block": {"type": "text", "text": ""}}),
+        serde_json::json!({"type": "content_block_delta", "index": 0,
+            "delta": {"type": "text_delta", "text": "Let me check."}}),
+        serde_json::json!({"type": "content_block_stop", "index": 0}),
+        record_call_start(),
+        serde_json::json!({"type": "content_block_delta", "index": 0,
+            "delta": {"type": "input_json_delta", "partial_json": "{\"lab"}}),
+        serde_json::json!({
+            "type": "message_delta",
+            "delta": {"stop_reason": "max_tokens"},
+            "usage": {"output_tokens": 5}
+        }),
+        serde_json::json!({"type": "message_stop"}),
+    ]);
+    let (run, calls) = stream_with_record_tool(reply, &["--schema", "label str"]).await;
+    assert_eq!(calls, "", "the tool ran");
+    run.code(2)
+        .stdout("")
+        .stderr(predicate::str::contains("raise max_tokens"));
+}
+
+/// A complete text block, then `stop_reason`.
+fn text_reply(text: &str, stop_reason: &str) -> String {
+    anthropic_sse(&[
+        serde_json::json!({"type": "content_block_start", "index": 0,
+            "content_block": {"type": "text", "text": ""}}),
+        serde_json::json!({"type": "content_block_delta", "index": 0,
+            "delta": {"type": "text_delta", "text": text}}),
+        serde_json::json!({"type": "content_block_stop", "index": 0}),
+        serde_json::json!({
+            "type": "message_delta",
+            "delta": {"stop_reason": stop_reason},
+            "usage": {"output_tokens": 5}
+        }),
+        serde_json::json!({"type": "message_stop"}),
+    ])
+}
+
+#[tokio::test]
+async fn prompt_schema_fails_when_answer_is_cut_off() {
+    let reply = text_reply(r#"{"label": "A"#, "max_tokens");
+    let (run, _) = stream_with_record_tool(reply, &["--schema", "label str"]).await;
+    run.code(2)
+        .stdout("")
+        .stderr(predicate::str::contains("raise max_tokens"));
+}
+
+#[tokio::test]
+async fn prompt_schema_fails_when_the_answer_is_blank() {
+    let reply = text_reply(" \n", "end_turn");
+    let (run, _) = stream_with_record_tool(reply, &["--schema", "label str"]).await;
+    run.code(2)
+        .stdout("")
+        .stderr(predicate::str::contains("the model returned an empty reply"));
+}
+
+#[tokio::test]
+async fn prompt_schema_fails_when_the_answer_is_not_json() {
+    let reply = text_reply(r#"{"label":"unfinished"#, "end_turn");
+    let (run, _) = stream_with_record_tool(reply, &["--schema", "label str"]).await;
+    run.code(2)
+        .stdout("")
+        .stderr(predicate::str::contains("the reply is not valid JSON"))
+        .stderr(predicate::str::contains("max_tokens").not());
 }
 
 #[test]

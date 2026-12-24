@@ -147,7 +147,7 @@ fn build_from_conversation(prompt: &Prompt) -> llm_core::Result<Vec<Message>> {
                 for result in &msg.tool_results {
                     messages.push(Message {
                         role: "tool".into(),
-                        content: Some(MessageContent::Text(result.output.clone())),
+                        content: Some(MessageContent::Text(result.content().to_string())),
                         tool_calls: None,
                         tool_call_id: result.tool_call_id.clone(),
                     });
@@ -245,7 +245,7 @@ fn append_tool_exchange(
     for result in tool_results {
         messages.push(Message {
             role: "tool".into(),
-            content: Some(MessageContent::Text(result.output.clone())),
+            content: Some(MessageContent::Text(result.content().to_string())),
             tool_calls: None,
             tool_call_id: result.tool_call_id.clone(),
         });
@@ -638,6 +638,39 @@ mod tests {
                 }
             }
             _ => panic!("expected Parts"),
+        }
+    }
+
+    /// A failed tool call has no output, only an error.
+    fn failed_call() -> (Vec<llm_core::ToolCall>, Vec<llm_core::ToolResult>) {
+        let call = llm_core::ToolCall {
+            name: "get_weather".into(),
+            arguments: serde_json::json!({}),
+            tool_call_id: Some("call_1".into()),
+        };
+        let result = llm_core::ToolResult {
+            name: "get_weather".into(),
+            output: String::new(),
+            tool_call_id: Some("call_1".into()),
+            error: Some("city not found".into()),
+        };
+        (vec![call], vec![result])
+    }
+
+    #[test]
+    fn tool_error_is_sent_to_the_model() {
+        let (calls, results) = failed_call();
+        let history = Prompt::new("").with_messages(vec![
+            llm_core::Message::user("Hi"),
+            llm_core::Message::assistant_with_tool_calls("", calls.clone()),
+            llm_core::Message::tool_results(results.clone()),
+        ]);
+        let single = Prompt::new("Hi").with_tool_calls(calls).with_tool_results(results);
+        for prompt in [history, single] {
+            let messages = build_messages(&prompt).unwrap();
+            let sent = serde_json::to_value(messages.last().unwrap()).unwrap();
+            assert_eq!(sent["role"], "tool");
+            assert_eq!(sent["content"], "city not found");
         }
     }
 }

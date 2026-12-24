@@ -12,7 +12,7 @@ keywords = ["llm", "openai", "gpt", "streaming", "ai"]
 categories = ["api-bindings", "asynchronous"]
 
 [dependencies]
-llm-core = { path = "../llm-core", version = "0.11.0" }
+llm-core = { path = "../llm-core", version = "0.12.0" }
 reqwest = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

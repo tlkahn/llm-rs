@@ -105,6 +105,17 @@ pub struct ToolResult {
     pub error: Option<String>,
 }
 
+impl ToolResult {
+    /// The text to send to the model: the output, or the error of a tool that
+    /// failed without any output.
+    pub fn content(&self) -> &str {
+        match &self.error {
+            Some(error) if self.output.is_empty() => error,
+            _ => &self.output,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "lowercase")]
 pub enum Role {
@@ -166,6 +177,26 @@ impl Message {
 }
 
 pub type Options = std::collections::HashMap<String, serde_json::Value>;
+
+/// The `max_tokens` option, or `None` if it is not set. Any value that is not a
+/// token count is an error: ignoring it would silently remove the user's limit.
+pub fn max_tokens_option(options: &Options) -> crate::Result<Option<u64>> {
+    let value = match options.get("max_tokens") {
+        None | Some(serde_json::Value::Null) => return Ok(None),
+        Some(value) => value,
+    };
+    // `-o max_tokens 100.0` is parsed as a float.
+    let whole_float = || {
+        let number = value.as_f64()?;
+        let is_count = number.fract() == 0.0 && (0.0..=u32::MAX.into()).contains(&number);
+        is_count.then_some(number as u64)
+    };
+    value.as_u64().or_else(whole_float).map(Some).ok_or_else(|| {
+        crate::LlmError::Model(format!(
+            "max_tokens must be a non-negative whole number (got {value})"
+        ))
+    })
+}
 
 /// A materialized response after stream collection.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -452,6 +483,49 @@ mod tests {
             error: Some("timeout".into()),
         };
         assert!(result.error.is_some());
+    }
+
+    #[test]
+    fn tool_result_content_keeps_the_output_of_a_failed_tool() {
+        let result = ToolResult {
+            name: "search".into(),
+            output: "2 of 3 pages".into(),
+            tool_call_id: None,
+            error: Some("timeout".into()),
+        };
+        assert_eq!(result.content(), "2 of 3 pages");
+    }
+
+    // --- max_tokens option ---
+
+    fn max_tokens(value: serde_json::Value) -> Result<Option<u64>, String> {
+        let options = Options::from([("max_tokens".to_string(), value)]);
+        max_tokens_option(&options).map_err(|e| e.to_string())
+    }
+
+    #[test]
+    fn max_tokens_option_rejects_invalid_values() {
+        for value in [
+            serde_json::json!(100.5),
+            serde_json::json!(-5),
+            serde_json::json!("lots"),
+            serde_json::json!(true),
+        ] {
+            let expected =
+                format!("model error: max_tokens must be a non-negative whole number (got {value})");
+            assert_eq!(max_tokens(value), Err(expected));
+        }
+    }
+
+    #[test]
+    fn max_tokens_option_accepts_a_whole_float() {
+        assert_eq!(max_tokens(serde_json::json!(100.0)), Ok(Some(100)));
+    }
+
+    #[test]
+    fn max_tokens_option_can_be_unset() {
+        assert_eq!(max_tokens_option(&Options::new()).unwrap(), None);
+        assert_eq!(max_tokens(serde_json::Value::Null), Ok(None));
     }
 
     // --- Prompt tests ---

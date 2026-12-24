@@ -25,6 +25,12 @@ pub trait Provider: Send + Sync {
         &[]
     }
 
+    /// Check that `model` can serve `prompt` without sending anything, so a
+    /// combination the API is known to reject fails with a useful message.
+    fn validate(&self, _model: &str, _prompt: &Prompt) -> Result<()> {
+        Ok(())
+    }
+
     async fn execute(
         &self,
         model: &str,
@@ -53,6 +59,12 @@ pub trait Provider {
     /// known to host vision-capable models.
     fn default_attachment_types(&self) -> &'static [&'static str] {
         &[]
+    }
+
+    /// Check that `model` can serve `prompt` without sending anything, so a
+    /// combination the API is known to reject fails with a useful message.
+    fn validate(&self, _model: &str, _prompt: &Prompt) -> Result<()> {
+        Ok(())
     }
 
     async fn execute(
@@ -221,5 +233,10 @@ mod tests {
         } else {
             panic!("expected NeedsKey error");
         }
+    }
+
+    #[test]
+    fn provider_validate_defaults_to_ok() {
+        assert!(MockProvider.validate("mock-fast", &Prompt::new("Hi")).is_ok());
     }
 }

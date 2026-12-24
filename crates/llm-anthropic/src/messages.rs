@@ -81,14 +81,19 @@ fn build_from_conversation(prompt: &Prompt) -> llm_core::Result<Vec<Message>> {
                 });
             }
             llm_core::Role::Assistant => {
+                // The API rejects blank text, which a model can return.
+                let has_text = !msg.content.trim().is_empty();
                 if msg.tool_calls.is_empty() {
+                    if !has_text {
+                        continue;
+                    }
                     messages.push(Message {
                         role: "assistant".into(),
                         content: MessageContent::Text(msg.content.clone()),
                     });
                 } else {
                     let mut blocks = Vec::new();
-                    if !msg.content.is_empty() {
+                    if has_text {
                         blocks.push(ContentBlock::text(&msg.content));
                     }
                     for tc in &msg.tool_calls {
@@ -207,7 +212,7 @@ fn map_tool_result(tr: &llm_core::ToolResult) -> ContentBlock {
         name: None,
         input: None,
         tool_use_id: tr.tool_call_id.clone(),
-        content: Some(tr.output.clone()),
+        content: Some(tr.content().to_string()),
         is_error: tr.error.as_ref().map(|_| true),
         source: None,
     }
@@ -848,5 +853,77 @@ mod tests {
                 );
             }
         }
+    }
+
+    // --- Empty assistant turns ---
+
+    /// The messages sent when `assistant` sits between two user messages.
+    fn sent_around(assistant: llm_core::Message) -> Vec<Message> {
+        let mut prompt = Prompt::new("");
+        prompt.messages = vec![
+            llm_core::Message::user("first"),
+            assistant,
+            llm_core::Message::user("second"),
+        ];
+        build_messages(&prompt).unwrap()
+    }
+
+    fn roles(messages: &[Message]) -> Vec<&str> {
+        messages.iter().map(|m| m.role.as_str()).collect()
+    }
+
+    #[test]
+    fn empty_assistant_turn_is_skipped() {
+        let messages = sent_around(llm_core::Message::assistant(""));
+        assert_eq!(roles(&messages), ["user", "user"]);
+    }
+
+    #[test]
+    fn whitespace_only_assistant_turn_is_skipped() {
+        let messages = sent_around(llm_core::Message::assistant(" \n"));
+        assert_eq!(roles(&messages), ["user", "user"]);
+    }
+
+    /// The `(type, text)` of each block in the assistant turn of `messages`.
+    fn assistant_blocks(messages: &[Message]) -> Vec<(&str, Option<&str>)> {
+        let MessageContent::Blocks(blocks) = &messages[1].content else {
+            panic!("expected blocks");
+        };
+        blocks.iter().map(|b| (b.block_type.as_str(), b.text.as_deref())).collect()
+    }
+
+    fn turn_with_tool_call(text: &str) -> llm_core::Message {
+        let call = llm_core::ToolCall {
+            name: "t".into(),
+            arguments: serde_json::json!({}),
+            tool_call_id: Some("toolu_1".into()),
+        };
+        llm_core::Message::assistant_with_tool_calls(text, vec![call])
+    }
+
+    #[test]
+    fn assistant_turn_with_only_tool_calls_is_kept() {
+        let messages = sent_around(turn_with_tool_call(""));
+        assert_eq!(roles(&messages), ["user", "assistant", "user"]);
+        assert_eq!(assistant_blocks(&messages), [("tool_use", None)]);
+    }
+
+    #[test]
+    fn whitespace_text_beside_tool_calls_is_omitted() {
+        let messages = sent_around(turn_with_tool_call(" \n"));
+        assert_eq!(assistant_blocks(&messages), [("tool_use", None)]);
+    }
+
+    #[test]
+    fn tool_error_is_sent_to_the_model() {
+        let result = llm_core::ToolResult {
+            name: "get_weather".into(),
+            output: String::new(),
+            tool_call_id: Some("toolu_1".into()),
+            error: Some("city not found".into()),
+        };
+        let sent = map_tool_result(&result);
+        assert_eq!(sent.content.as_deref(), Some("city not found"));
+        assert_eq!(sent.is_error, Some(true));
     }
 }

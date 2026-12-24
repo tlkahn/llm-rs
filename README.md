@@ -484,7 +484,7 @@ Optional parameters: `provider` (`"openai"` or `"anthropic"`), `base_url` for cu
 
 ## Installation
 
-Requires Rust 1.85+ (2024 edition).
+Requires Rust 1.91+ (2024 edition).
 
 ```bash
 git clone https://github.com/user/llm-rs
@@ -604,4 +604,4 @@ Next up: Ollama provider, attachments, extract flags. See the Future Work sectio
 
 ## License
 
-GPLv3
+MIT

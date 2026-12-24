@@ -1,0 +1,9 @@
+#!/bin/sh
+# Appends the arguments of every call to $RECORD_FILE, one line per call.
+if [ "$1" = "--schema" ]; then
+    echo '{"name":"record","description":"Record a call","input_schema":{"type":"object","properties":{}}}'
+    exit 0
+fi
+read -r input
+echo "$input" >> "$RECORD_FILE"
+echo "recorded"

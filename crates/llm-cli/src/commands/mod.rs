@@ -15,6 +15,23 @@ use llm_core::{Config, Options, Provider, parse_option_value};
 
 use crate::subprocess;
 
+/// The conversation ID of a finished log attempt.
+///
+/// If the request itself failed, that error matters more and is returned after
+/// logging, so a log failure is only a warning.
+pub(crate) fn logged_id(
+    logged: llm_core::Result<String>,
+    failure: Option<&llm_core::LlmError>,
+) -> llm_core::Result<Option<String>> {
+    match logged {
+        Err(e) if failure.is_some() => {
+            eprintln!("Warning: failed to log: {e}");
+            Ok(None)
+        }
+        logged => logged.map(Some),
+    }
+}
+
 /// Returns all compiled-in providers.
 pub fn compiled_providers() -> Vec<Box<dyn Provider>> {
     let mut providers: Vec<Box<dyn Provider>> = Vec::new();

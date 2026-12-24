@@ -143,21 +143,11 @@ impl ToolExecutor for ExternalToolExecutor {
 
 #[cfg(test)]
 mod tests {
+    use super::super::test_util::write_script;
     use super::*;
 
-    fn make_tool_script(dir: &std::path::Path, name: &str, script: &str) -> PathBuf {
-        let path = dir.join(name);
-        std::fs::write(&path, script).unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
-        path
-    }
-
     fn make_upper_tool(dir: &std::path::Path) -> (PathBuf, Tool) {
-        let path = make_tool_script(
+        let path = write_script(
             dir,
             "llm-tool-upper",
             r#"#!/bin/sh
@@ -204,7 +194,7 @@ echo "$input" | python3 -c "import sys,json; print(json.load(sys.stdin)['text'].
     #[tokio::test]
     async fn execute_tool_nonzero_exit() {
         let dir = tempfile::TempDir::new().unwrap();
-        let path = make_tool_script(
+        let path = write_script(
             dir.path(),
             "llm-tool-fail",
             "#!/bin/sh\necho 'something went wrong' >&2\nexit 1",
@@ -232,7 +222,7 @@ echo "$input" | python3 -c "import sys,json; print(json.load(sys.stdin)['text'].
     #[tokio::test]
     async fn execute_tool_timeout() {
         let dir = tempfile::TempDir::new().unwrap();
-        let path = make_tool_script(
+        let path = write_script(
             dir.path(),
             "llm-tool-slow",
             "#!/bin/sh\nsleep 10",
@@ -260,7 +250,7 @@ echo "$input" | python3 -c "import sys,json; print(json.load(sys.stdin)['text'].
     #[tokio::test]
     async fn execute_tool_empty_stdout() {
         let dir = tempfile::TempDir::new().unwrap();
-        let path = make_tool_script(
+        let path = write_script(
             dir.path(),
             "llm-tool-empty",
             "#!/bin/sh\nexit 0",

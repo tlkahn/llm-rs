@@ -2,3 +2,4 @@
 crates/llm-python/target/
 crates/llm-wasm/target/
 target/
+doc/interview/
