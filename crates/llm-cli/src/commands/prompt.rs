@@ -124,7 +124,7 @@ pub async fn run(args: &PromptArgs) -> llm_core::Result<()> {
 
     // Find the provider for this model
     let all_providers = providers().await;
-    let (provider, _model_info) = find_provider(&all_providers, &model_id)?;
+    let (provider, _model_info) = find_provider(&all_providers, &model_id, &paths)?;
 
     // Wrap provider with retry logic if --retries is set
     let retry_provider;
@@ -519,15 +519,22 @@ pub(crate) fn format_message_summary(messages: &[Message]) -> String {
 pub(crate) fn find_provider<'a>(
     providers: &'a [Box<dyn Provider>],
     model_id: &str,
+    paths: &Paths,
 ) -> llm_core::Result<(&'a dyn Provider, llm_core::ModelInfo)> {
     for provider in providers {
-        for model in provider.models() {
-            if model.id == model_id {
-                return Ok((provider.as_ref(), model));
+        let catalog = super::catalog::load(paths, provider.id());
+        if let Some(model) = catalog
+            .models(provider.as_ref())
+            .into_iter()
+            .find(|m| m.id == model_id)
+        {
+            if let Some(date) = catalog.shutdown(model_id) {
+                eprintln!("Warning: {model_id} has a reported shutdown date of {date}");
             }
+            return Ok((provider.as_ref(), model));
         }
     }
     Err(llm_core::LlmError::Model(format!(
-        "unknown model: {model_id}"
+        "unknown model: {model_id}. Try `llm models refresh`"
     )))
 }

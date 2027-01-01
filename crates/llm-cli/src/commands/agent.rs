@@ -281,7 +281,7 @@ async fn run_agent(args: &AgentRunArgs) -> llm_core::Result<()> {
 
     // Find the provider for this model
     let all_providers = providers().await;
-    let (provider, _model_info) = find_provider(&all_providers, &model_id)?;
+    let (provider, _model_info) = find_provider(&all_providers, &model_id, &paths)?;
 
     // Wrap provider with retry logic: CLI --retries overrides agent TOML [retry]
     let retry_config = args

@@ -912,6 +912,7 @@ dependencies = [
  "llm-openai",
  "llm-store",
  "predicates",
+ "reqwest",
  "rpassword",
  "rustyline",
  "serde",
