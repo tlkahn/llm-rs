@@ -1,5 +1,6 @@
 pub mod agent;
 pub mod aliases;
+mod catalog;
 pub mod chat;
 pub mod dry_run;
 pub mod keys;

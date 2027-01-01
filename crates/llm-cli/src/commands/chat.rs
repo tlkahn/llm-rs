@@ -67,7 +67,7 @@ pub async fn run(args: &ChatArgs) -> llm_core::Result<()> {
 
     // Find the provider for this model
     let all_providers = providers().await;
-    let (provider, _model_info) = find_provider(&all_providers, &model_id)?;
+    let (provider, _model_info) = find_provider(&all_providers, &model_id, &paths)?;
 
     // Wrap provider with retry logic if --retries is set
     let retry_provider;

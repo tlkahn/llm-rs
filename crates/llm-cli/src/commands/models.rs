@@ -7,6 +7,8 @@ use super::providers;
 
 #[derive(Subcommand)]
 pub enum ModelsCommand {
+    /// Refresh the local catalog using configured provider keys
+    Refresh,
     /// List available models
     List,
     /// Show or set the default model
@@ -20,10 +22,12 @@ pub async fn run(cmd: &ModelsCommand) -> Result<()> {
     let paths = Paths::resolve()?;
 
     match cmd {
+        ModelsCommand::Refresh => super::catalog::refresh(&paths).await?,
         ModelsCommand::List => {
             let providers = providers().await;
             for provider in &providers {
-                for model in provider.models() {
+                let catalog = super::catalog::load(&paths, provider.id());
+                for model in catalog.models(provider.as_ref()) {
                     println!("{} ({})", model.id, provider.id());
                 }
             }

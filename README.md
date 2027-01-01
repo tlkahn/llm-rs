@@ -330,10 +330,24 @@ Keys are resolved in order: `--key` flag, `keys.toml`, environment variable (e.g
 ### Model management
 
 ```bash
-llm models list              # List available models (OpenAI + Anthropic)
+llm models refresh           # Update the local model catalog using configured API keys
+llm models list              # List available models (no catalog requests)
 llm models default           # Show current default model
 llm models default gpt-4o    # Set default model
 ```
+
+Only `llm models refresh` fetches model lists. It queries the official OpenAI
+and Anthropic APIs for which you have keys. If you set a provider's
+`*_BASE_URL` to a custom server, refresh skips that provider and the CLI
+ignores its official cache. External provider plugins keep their own lists.
+
+Each successful refresh replaces that provider's timestamped
+`models-<provider>.json` under `$LLM_USER_PATH` (otherwise the XDG data
+directory for llm). A failed refresh leaves its previous list in place.
+Run refresh again after changing accounts or access. Lists do not expire.
+Built-in models keep their curated capabilities. Discovery uses model names
+to omit non-chat families and does not infer tool, schema or vision support.
+An available ID does not guarantee access to Chat Completions or Messages.
 
 Available models:
 - **OpenAI:** `gpt-4o`, `gpt-4o-mini`
